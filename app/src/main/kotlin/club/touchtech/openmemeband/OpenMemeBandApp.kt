@@ -7,12 +7,16 @@ import club.touchtech.openmemeband.data.CompanionLink
 import club.touchtech.openmemeband.data.LastSeenStore
 import club.touchtech.openmemeband.data.StarNudge
 import club.touchtech.openmemeband.diagnostics.LogBook
+import club.touchtech.openmemeband.features.CommunityStore
 import club.touchtech.openmemeband.features.FeatureHub
+import club.touchtech.openmemeband.features.InterconnectBridge
 import club.touchtech.openmemeband.update.AppUpdater
 
 class OpenMemeBandApp : Application() {
     val manager: BandManager by lazy { BandManager(this) }
     val features: FeatureHub by lazy { FeatureHub(this, manager) }
+    val bridge: InterconnectBridge by lazy { InterconnectBridge(this, features.bandApps) }
+    val store: CommunityStore by lazy { CommunityStore(this) }
     val lastSeen: LastSeenStore by lazy { LastSeenStore(this, manager.link) }
     val starNudge: StarNudge by lazy { StarNudge(this, manager.link) }
     val updater: AppUpdater by lazy { AppUpdater(this) }
@@ -23,6 +27,7 @@ class OpenMemeBandApp : Application() {
         // Before anything opens the database or reads settings.
         AppBackup.applyPending(this)
         features.start()
+        bridge
         lastSeen
         starNudge
         CompanionLink.observeAll(this)
@@ -35,6 +40,12 @@ val android.content.Context.bandManager: BandManager
 
 val android.content.Context.features: FeatureHub
     get() = (applicationContext as OpenMemeBandApp).features
+
+val android.content.Context.interconnectBridge: InterconnectBridge
+    get() = (applicationContext as OpenMemeBandApp).bridge
+
+val android.content.Context.communityStore: CommunityStore
+    get() = (applicationContext as OpenMemeBandApp).store
 
 val android.content.Context.lastSeen: LastSeenStore
     get() = (applicationContext as OpenMemeBandApp).lastSeen

@@ -113,6 +113,18 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
 
     PushedScreen(title = stringResource(R.string.band_row_faces), onBack = { navigator.back() }, state = list) {
         if (job != FileJob.Idle && jobFrom == Route.FacesApps) item(key = "job") { JobCard(job, fileName, vm::clearResult) }
+        item(key = "discover-faces") {
+            RowGroup {
+                row {
+                    ListRow(
+                        title = stringResource(R.string.store_title),
+                        subtitle = stringResource(R.string.store_row_sub),
+                        leading = { IconTile(R.drawable.ic_public, Omb.colors.primaryContainer, Omb.colors.onPrimaryContainer) },
+                        onClick = { navigator.push(Route.Store()) },
+                    )
+                }
+            }
+        }
         val f = faces
         val a = apps
         if (phase != ListPhase.READY || f == null || a == null) {

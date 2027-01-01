@@ -8,6 +8,7 @@ import club.touchtech.openmemeband.diagnostics.LogBook
 import club.touchtech.openmemeband.protocol.features.BandApp
 import club.touchtech.openmemeband.protocol.features.BandFilesFormat
 import club.touchtech.openmemeband.protocol.features.DataUpload
+import club.touchtech.openmemeband.protocol.features.FaceStore
 import club.touchtech.openmemeband.protocol.features.Incoming
 import club.touchtech.openmemeband.protocol.features.QuickApps
 import club.touchtech.openmemeband.protocol.features.WatchFace
@@ -174,6 +175,61 @@ class BandFiles(
         if (faces != null && faces.none { it.id == id }) throw Stop("The band didn't keep the face")
         withContext(Dispatchers.IO) { previews.saveFace(id, data) }
         "Face installed: ${file.name ?: id}"
+    }
+
+
+    fun installStoreFace(
+        bandId: String,
+        replaces: Collection<String>,
+        onInstalled: (String) -> Unit,
+        download: suspend (onProgress: (Float) -> Unit) -> ByteArray,
+    ) = job("Downloading") {
+        val data = try {
+            download { p -> _job.value = FileJob.Working("Downloading", p) }
+        } catch (e: DownloadException) {
+            throw Stop(e.why)
+        }
+        val file = BandFilesFormat.face(data)
+        if (file == null) throw Stop("This isn't a watch face file the band knows")
+        if (file.id != bandId) throw Stop("The downloaded file didn't match the selected face")
+        if (!connection.isReady) throw Stop("Disconnected during download")
+
+        _job.value = FileJob.Working("Asking the band")
+        val prep = request(Watchfaces.prepare(bandId, data.size), "watch face install request", SHORT_MS) { it as? Incoming.FacePrepared }
+            ?: throw Stop("The band didn't answer")
+        when {
+            prep.status == Watchfaces.ALREADY_INSTALLED -> {
+                request(Watchfaces.setCurrent(bandId), "set watch face", SHORT_MS) { it as? Incoming.FaceAnswer }
+                refreshFaces()
+                withContext(Dispatchers.IO) { previews.saveFace(bandId, data) }
+                onInstalled(bandId)
+                return@job "That face was already on the band; it's now the current one"
+            }
+            prep.status != Watchfaces.OK -> throw Stop(faceStatusText(prep.status, prep.canReplace))
+        }
+
+        upload(DataUpload.TYPE_WATCHFACE, data, "watch face")
+
+        _job.value = FileJob.Working("Installing on the band", 0.99f)
+        val result = withTimeoutOrNull(RESULT_MS) { replies.mapNotNull { it as? Incoming.FaceInstalled }.first() }
+        if (result != null && result.code !in 2..3) throw Stop(faceStatusText(result.code, false))
+        if (result?.code != 3) request(Watchfaces.setCurrent(bandId), "set watch face", SHORT_MS) { it as? Incoming.FaceAnswer }
+        val faces = refreshFaces()
+        if (faces != null && faces.none { it.id == bandId }) throw Stop("The band didn't keep the face")
+        withContext(Dispatchers.IO) { previews.saveFace(bandId, data) }
+        onInstalled(bandId)
+
+        if (replaces.isNotEmpty() && faces != null && faces.any { it.id == bandId && it.current }) {
+            val old = FaceStore.oldVersionsToRemove(replaces, faces)
+            for (oldId in old) {
+                val ok = request(Watchfaces.delete(oldId), "delete old watch face version", SHORT_MS) {
+                    (it as? Incoming.FaceAnswer)?.takeIf { a -> a.subtype == Watchfaces.SUB_DELETE }
+                }
+                if (ok?.ok == true) previews.deleteFace(oldId)
+            }
+            if (old.isNotEmpty()) refreshFaces()
+        }
+        "Face installed: ${file.name ?: bandId}"
     }
 
     fun installApp(uri: Uri) = job("Reading the file") {
