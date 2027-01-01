@@ -101,10 +101,16 @@ object RemoteCmd {
     const val CURSOR_OFF = "CURSOR_OFF"
     const val CURSOR_MOVE = "CURSOR_MOVE"
     const val CLICK = "CLICK"
+    const val DOUBLE_TAP = "DOUBLE_TAP"
     const val DRAG = "DRAG"
     const val APP_LAUNCH = "APP_LAUNCH"
     const val NOTIFY_DISMISS = "NOTIFY_DISMISS"
     const val QUICK_SETTINGS = "QUICK_SETTINGS"
+    const val TEXT = "TEXT"
+    const val KEY_ENTER = "KEY_ENTER"
+    const val KEY_BACKSPACE = "KEY_BACKSPACE"
+    const val BATTERY_REQ = "BATTERY_REQ"
+    const val BATTERY = "BATTERY"
     const val PING = "PING"
     const val PONG = "PONG"
     const val ACK = "ACK"
@@ -127,10 +133,16 @@ object RemoteCmdText {
         RemoteCmd.CURSOR_OFF to "Cursor Off",
         RemoteCmd.CURSOR_MOVE to "Cursor Move",
         RemoteCmd.CLICK to "Tap",
+        RemoteCmd.DOUBLE_TAP to "Double Tap",
         RemoteCmd.DRAG to "Drag",
         RemoteCmd.APP_LAUNCH to "Launch App",
         RemoteCmd.NOTIFY_DISMISS to "Notifications",
         RemoteCmd.QUICK_SETTINGS to "Quick Settings",
+        RemoteCmd.TEXT to "Type Text",
+        RemoteCmd.KEY_ENTER to "Enter",
+        RemoteCmd.KEY_BACKSPACE to "Backspace",
+        RemoteCmd.BATTERY_REQ to "Phone Battery",
+        RemoteCmd.BATTERY to "Battery",
         RemoteCmd.PING to "Ping",
         RemoteCmd.PONG to "Pong",
         RemoteCmd.ACK to "Ack",

@@ -3,6 +3,7 @@ package club.touchtech.openmemeband.features.remote
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import club.touchtech.openmemeband.diagnostics.LogBook
@@ -40,13 +41,14 @@ class BandRemoteFeature(
 
         private val GESTURE_CMDS = setOf(
             RemoteCmd.SWIPE_UP, RemoteCmd.SWIPE_DOWN, RemoteCmd.SWIPE_LEFT, RemoteCmd.SWIPE_RIGHT,
-            RemoteCmd.CLICK, RemoteCmd.DRAG,
+            RemoteCmd.CLICK, RemoteCmd.DOUBLE_TAP, RemoteCmd.DRAG,
         )
         private val SYNC_CMDS = setOf(
             RemoteCmd.BACK, RemoteCmd.HOME, RemoteCmd.RECENTS, RemoteCmd.LOCK,
             RemoteCmd.VOLUME_UP, RemoteCmd.VOLUME_DOWN, RemoteCmd.VOLUME_MUTE,
             RemoteCmd.CURSOR_ON, RemoteCmd.CURSOR_OFF, RemoteCmd.APP_LAUNCH,
             RemoteCmd.NOTIFY_DISMISS, RemoteCmd.QUICK_SETTINGS,
+            RemoteCmd.TEXT, RemoteCmd.KEY_ENTER, RemoteCmd.KEY_BACKSPACE,
         )
     }
 
@@ -92,6 +94,7 @@ class BandRemoteFeature(
     override fun onConnected() {
         LogBook.i("Band Remote connected on band")
         _status.update { it.copy(bandConnected = true) }
+        sendPhoneBattery(0)
     }
 
     override fun onDisconnected() {
@@ -143,6 +146,9 @@ class BandRemoteFeature(
             RemoteCmd.ACK, RemoteCmd.PONG -> Unit
             RemoteCmd.PING -> {
                 bandApps.send(PACKAGE, BandRemoteProtocol.encode(RemoteCmd.PONG, frame.seq, ""))
+            }
+            RemoteCmd.BATTERY_REQ -> {
+                sendPhoneBattery(frame.seq)
             }
             else -> execute(frame)
         }
@@ -198,6 +204,7 @@ class BandRemoteFeature(
 
             when (frame.cmd) {
                 RemoteCmd.CLICK -> handleClick(svc, frame.arg, listener)
+                RemoteCmd.DOUBLE_TAP -> svc.performDoubleTap(listener)
                 RemoteCmd.DRAG -> handleDrag(svc, frame.arg, listener)
                 else -> {
                     val dir = when (frame.cmd) {
@@ -235,6 +242,9 @@ class BandRemoteFeature(
             RemoteCmd.APP_LAUNCH -> launchApp(frame.arg)
             RemoteCmd.NOTIFY_DISMISS -> svc.performNotifications()
             RemoteCmd.QUICK_SETTINGS -> svc.performQuickSettings()
+            RemoteCmd.TEXT -> svc.inputText(frame.arg)
+            RemoteCmd.KEY_ENTER -> svc.performEnter()
+            RemoteCmd.KEY_BACKSPACE -> svc.performBackspace()
             else -> false
         }
 
@@ -330,6 +340,14 @@ class BandRemoteFeature(
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
             true
         }.getOrDefault(false)
+    }
+
+    private fun sendPhoneBattery(seq: Int) {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager ?: return
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        if (pct in 0..100) {
+            bandApps.send(PACKAGE, BandRemoteProtocol.encode(RemoteCmd.BATTERY, seq, "$pct%"))
+        }
     }
 
     private fun sendAck(seq: Int, result: String) {

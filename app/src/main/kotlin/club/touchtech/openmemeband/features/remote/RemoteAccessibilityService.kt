@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.PointF
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -337,4 +338,84 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     fun lockScreen(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) else false
+
+    fun performDoubleTap(cb: GestureResultListener) {
+        val pos = CursorPointer.position()
+        val (w, h) = currentDisplaySize()
+        val x = pos?.x ?: (w * 0.5f)
+        val y = pos?.y ?: (h * 0.5f)
+        val p1 = Path().apply { moveTo(x, y) }
+        val p2 = Path().apply { moveTo(x, y) }
+        val s1 = GestureDescription.StrokeDescription(p1, 0L, 45L)
+        val s2 = GestureDescription.StrokeDescription(p2, 110L, 45L)
+        val gesture = GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
+        val gcb = object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) {
+                cb.onGestureResult(GestureResult(true, GesturePath.CLICK, "doubleTap completed"))
+            }
+            override fun onCancelled(g: GestureDescription?) {
+                cb.onGestureResult(GestureResult(false, GesturePath.CLICK, "doubleTap CANCELLED"))
+            }
+        }
+        try {
+            dispatchOnMain(gesture, gcb)
+        } catch (e: Throwable) {
+            cb.onGestureResult(GestureResult(false, GesturePath.CLICK, "doubleTap EXCEPTION ${e.message}"))
+        }
+    }
+
+    private fun findEditableFocus(): AccessibilityNodeInfo? {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) return focused
+        val root = rootInActiveWindow ?: return focused
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 160) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isEditable && (node.isFocused || node.isFocusable)) return node
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return focused
+    }
+
+    fun inputText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val node = findEditableFocus() ?: return false
+        val current = node.text?.toString().orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+        val base = if (current == hint && hint.isNotEmpty()) "" else current
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, base + text)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    fun performBackspace(): Boolean {
+        val node = findEditableFocus() ?: return false
+        val current = node.text?.toString().orEmpty()
+        if (current.isEmpty()) return true
+        val delLen = if (current.length >= 2 &&
+            Character.isLowSurrogate(current[current.length - 1]) &&
+            Character.isHighSurrogate(current[current.length - 2])
+        ) 2 else 1
+        val next = current.substring(0, current.length - delLen)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    fun performEnter(): Boolean {
+        val node = findEditableFocus() ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+        }
+        return inputText("\n")
+    }
 }
