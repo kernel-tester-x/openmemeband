@@ -102,13 +102,13 @@ class BandAppLink(
     fun onBand(event: Incoming) {
         when (event) {
             is Incoming.AppStatusRequest -> onStatusRequest(event)
-            is Incoming.AppList -> if (!event.failed) announce(event.apps)
+            is Incoming.AppList -> announce(event.apps)
             is Incoming.AppMessage -> onMessage(event)
             else -> Unit
         }
     }
 
-    /** First real app list after login (an error is no list): say we're here for our apps and bridged apps. */
+    /** First real app list after login: say we're here for our apps and bridged apps. */
     private fun announce(list: List<BandApp>) {
         if (announced) return
         announced = true
