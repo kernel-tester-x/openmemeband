@@ -1,0 +1,596 @@
+package club.touchtech.openmemeband.features.tube
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import club.touchtech.openmemeband.diagnostics.LogBook
+import club.touchtech.openmemeband.features.BandAppLink
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class BandTubeStatus(
+    val bandConnected: Boolean = false,
+    val streaming: Boolean = false,
+    val muted: Boolean = true,
+    val nowPlaying: String = "",
+    val statsLine: String = "Idle",
+    val logs: List<String> = emptyList(),
+)
+
+/**
+ * Built-in BandTube handler for `com.marvis.bandtube` over OpenMemeBand's direct
+ * [BandAppLink] Bluetooth channel — no separate companion app or background service needed.
+ */
+class BandTubeFeature(
+    private val context: Context,
+    private val bandApps: BandAppLink,
+) : BandAppLink.Handler {
+
+    companion object {
+        const val PACKAGE = "com.marvis.bandtube"
+        private const val WINDOW = 2
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newFixedThreadPool(2)
+    private val frameSeq = AtomicInteger(0)
+    private val logFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val logBuf = ArrayDeque<String>()
+
+    private var player: HeadlessPlayer? = null
+    private var tickerRunning = false
+
+    @Volatile private var streamActive = false
+    @Volatile private var streamMode = "video"
+    @Volatile private var fullscreen = false
+    @Volatile private var pipeFull = false
+    private val inFlight = LinkedHashMap<String, Long>()
+    private var lastJpeg: ByteArray? = null
+
+    private var statAcks = 0
+    private var statBytes = 0
+    private var statRtt = 0L
+    private var statLost = 0
+    private var statSince = System.currentTimeMillis()
+
+    private var currentVideo: ResolvedVideo? = null
+    private var homeFeed: List<FeedItem> = emptyList()
+    private var shortsQueue: List<FeedItem> = emptyList()
+    private var shortsIndex = 0
+    private var lastNowJson = ""
+    private var lastShortJson = ""
+
+    private val pendingThumbs = mutableListOf<Pair<Int, String>>()
+    @Volatile private var sendingThumb = false
+    private var thumbStartedAt = 0L
+
+    private val _status = MutableStateFlow(BandTubeStatus())
+    val status: StateFlow<BandTubeStatus> = _status.asStateFlow()
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!tickerRunning) return
+            if (bandApps.isConnected()) {
+                val now = System.currentTimeMillis()
+                if (sendingThumb && now - thumbStartedAt > 3500L) {
+                    sendingThumb = false
+                    pumpNextThumbnail()
+                }
+                if (streamActive) {
+                    expireFrames()
+                    syncPlaybackState()
+                    showStats()
+                }
+            }
+            main.postDelayed(this, 1000L)
+        }
+    }
+
+    init {
+        bandApps.register(PACKAGE, this)
+    }
+
+    private fun ensurePlayer(): HeadlessPlayer {
+        player?.let { return it }
+        val p = HeadlessPlayer(
+            context = context,
+            canSendFrame = { streamActive && !pipeFull && bandApps.isConnected() },
+            onJpegFrame = { jpeg -> main.post { if (streamActive) sendFrame(jpeg) } },
+            onLog = { msg -> appendLog(msg) },
+        )
+        p.muted = _status.value.muted
+        p.init()
+        player = p
+        if (!tickerRunning) {
+            tickerRunning = true
+            main.postDelayed(ticker, 1000L)
+        }
+        return p
+    }
+
+    fun openOnBand(): Boolean {
+        appendLog("Opening BandTube on band")
+        return bandApps.open(PACKAGE)
+    }
+
+    fun toggleMute() {
+        val next = !_status.value.muted
+        player?.setMutedState(next)
+        _status.update { it.copy(muted = next) }
+        appendLog(if (next) "Audio muted" else "Audio ON (earbuds/speaker)")
+    }
+
+    fun refreshFeed() {
+        appendLog("Refreshing Home feed...")
+        loadHomeFeed(force = true)
+    }
+
+    fun searchAndSend(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        appendLog("Searching '$q'...")
+        streamActive = false
+        player?.streaming = false
+        player?.pause()
+        _status.update { it.copy(streaming = false) }
+        loadSearchFeed(q)
+    }
+
+    fun stopStream() {
+        streamActive = false
+        player?.streaming = false
+        player?.pause()
+        inFlight.clear()
+        pipeFull = false
+        _status.update { it.copy(streaming = false, statsLine = "Stopped") }
+        appendLog("Stream stopped")
+    }
+
+    override fun onConnected() {
+        LogBook.i("BandTube connected on band")
+        _status.update { it.copy(bandConnected = true, statsLine = "Connected to band") }
+        appendLog("BandTube connected")
+        if (homeFeed.isEmpty()) {
+            loadHomeFeed(force = true)
+        }
+    }
+
+    override fun onDisconnected() {
+        streamActive = false
+        player?.streaming = false
+        player?.pause()
+        inFlight.clear()
+        pipeFull = false
+        sendingThumb = false
+        _status.update { it.copy(bandConnected = false, streaming = false, statsLine = "Disconnected") }
+    }
+
+    override fun onMessage(payload: ByteArray) {
+        _status.update { if (it.bandConnected) it else it.copy(bandConnected = true) }
+        val raw = payload.decodeToString()
+        main.post { handleBandCommand(raw) }
+    }
+
+    private fun handleBandCommand(raw: String) {
+        val o = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+        val cmd = o?.optString("c") ?: raw.substringBefore('|')
+        val arg = o?.optString("a") ?: raw.substringAfter('|', "")
+
+        if (cmd != "FA" && cmd != "TA") {
+            appendLog("Band -> $cmd ${if (arg.isNotEmpty()) arg.take(24) else ""}")
+        }
+
+        when (cmd) {
+            "HELLO", "GET_FEED" -> {
+                streamActive = false
+                player?.streaming = false
+                streamMode = "video"
+                _status.update { it.copy(streaming = false) }
+                loadHomeFeed(force = true)
+            }
+            "MORE_FEED" -> {
+                streamActive = false
+                player?.streaming = false
+                _status.update { it.copy(streaming = false) }
+                loadSearchFeed("popular videos 2026")
+            }
+            "FILTER" -> {
+                streamActive = false
+                player?.streaming = false
+                _status.update { it.copy(streaming = false) }
+                if (arg.isEmpty() || arg == "All") loadHomeFeed(force = true) else loadSearchFeed(arg)
+            }
+            "OPEN" -> {
+                if (arg.isNotEmpty()) openVideoById(arg, isShort = false)
+            }
+            "OPEN_SHORTS" -> openShortsFeed()
+            "SHORTS_NEXT" -> {
+                if (shortsQueue.isNotEmpty()) {
+                    shortsIndex = (shortsIndex + 1) % shortsQueue.size
+                    openVideoById(shortsQueue[shortsIndex].id, isShort = true)
+                } else {
+                    openShortsFeed()
+                }
+            }
+            "SHORTS_PREV" -> {
+                if (shortsQueue.isNotEmpty()) {
+                    shortsIndex = if (shortsIndex - 1 < 0) shortsQueue.size - 1 else shortsIndex - 1
+                    openVideoById(shortsQueue[shortsIndex].id, isShort = true)
+                }
+            }
+            "STREAM_ON" -> {
+                val p = ensurePlayer()
+                streamActive = true
+                p.streaming = true
+                resetFramePipeline()
+                _status.update { it.copy(streaming = true) }
+            }
+            "STREAM_OFF", "STOP_STREAM" -> {
+                streamActive = false
+                player?.streaming = false
+                player?.pause()
+                _status.update { it.copy(streaming = false, statsLine = "Paused") }
+                pumpNextThumbnail()
+            }
+            "FA" -> {
+                inFlight[arg]?.let { statRtt += System.currentTimeMillis() - it; statAcks++ }
+                if (inFlight.containsKey(arg)) {
+                    val it = inFlight.keys.iterator()
+                    while (it.hasNext()) {
+                        val k = it.next()
+                        it.remove()
+                        if (k == arg) break
+                    }
+                }
+                expireFrames()
+            }
+            "TA" -> {
+                sendingThumb = false
+                pumpNextThumbnail()
+            }
+            "FS", "FULLSCREEN" -> {
+                fullscreen = arg == "1"
+                updatePlayerMode()
+                lastJpeg = null
+            }
+            "ROTATE_FS" -> {
+                val p = ensurePlayer()
+                p.fsRotate270 = !p.fsRotate270
+                lastJpeg = null
+                appendLog("Fullscreen rotation: ${if (p.fsRotate270) "270°" else "90°"}")
+            }
+            "PLAY_PAUSE" -> ensurePlayer().togglePlayPause()
+            "SEEK" -> ensurePlayer().seekBySeconds(arg.toIntOrNull() ?: 0)
+            "SEEK_BACK" -> ensurePlayer().seekBySeconds(-10)
+            "SEEK_FWD" -> ensurePlayer().seekBySeconds(10)
+            "GET_DETAILS" -> pushCurrentDetails()
+            "VOL_UP" -> adjustVol(AudioManager.ADJUST_RAISE)
+            "VOL_DOWN" -> adjustVol(AudioManager.ADJUST_LOWER)
+        }
+    }
+
+    private fun updatePlayerMode() {
+        val p = ensurePlayer()
+        p.mode = when {
+            streamMode == "shorts" -> HeadlessPlayer.FrameMode.SHORTS
+            fullscreen -> HeadlessPlayer.FrameMode.FULLSCREEN
+            else -> HeadlessPlayer.FrameMode.PORTRAIT
+        }
+    }
+
+    private fun resetFramePipeline() {
+        inFlight.clear()
+        lastJpeg = null
+        pipeFull = false
+        sendingThumb = false
+    }
+
+    private fun loadHomeFeed(force: Boolean) {
+        io.execute {
+            val items = YouTubeBackend.fetchHomeFeed(8)
+            if (items.isNotEmpty()) {
+                homeFeed = items
+                main.post { sendFeedToBand(items) }
+                appendLog("Loaded ${items.size} Home videos")
+            } else if (force) {
+                appendLog("Home feed empty (check internet)")
+            }
+        }
+    }
+
+    private fun loadSearchFeed(query: String) {
+        io.execute {
+            val items = YouTubeBackend.searchVideos(query, 8)
+            if (items.isNotEmpty()) {
+                homeFeed = items
+                main.post { sendFeedToBand(items) }
+                appendLog("Search '$query': ${items.size} videos")
+            } else {
+                appendLog("No results for '$query'")
+            }
+        }
+    }
+
+    private fun openShortsFeed() {
+        streamMode = "shorts"
+        updatePlayerMode()
+        io.execute {
+            if (shortsQueue.isEmpty()) {
+                shortsQueue = YouTubeBackend.fetchShortsFeed(12)
+                shortsIndex = 0
+                appendLog("Loaded ${shortsQueue.size} Shorts")
+            }
+            val first = shortsQueue.getOrNull(shortsIndex)
+            if (first != null) {
+                main.post { openVideoById(first.id, isShort = true) }
+            }
+        }
+    }
+
+    private fun openVideoById(videoId: String, isShort: Boolean) {
+        val p = ensurePlayer()
+        streamMode = if (isShort) "shorts" else "video"
+        streamActive = true
+        p.streaming = true
+        updatePlayerMode()
+        resetFramePipeline()
+        lastNowJson = ""
+        lastShortJson = ""
+        _status.update { it.copy(streaming = true) }
+
+        pushVideoThumbAsFirstFrame(videoId, isShort)
+        appendLog("Resolving $videoId...")
+
+        io.execute {
+            runCatching {
+                val resolved = YouTubeBackend.resolveVideo(videoId)
+                currentVideo = resolved
+                main.post {
+                    if (isShort) {
+                        val sJson = JSONObject().apply {
+                            put("t", "short")
+                            put("title", resolved.title)
+                            put("ch", resolved.channel)
+                            put("likes", resolved.likes)
+                            put("liked", false)
+                            put("subbed", false)
+                            put("play", true)
+                        }.toString()
+                        lastShortJson = sJson
+                        bandApps.send(PACKAGE, sJson)
+                    } else {
+                        val nJson = JSONObject().apply {
+                            put("t", "now")
+                            put("id", resolved.id)
+                            put("title", resolved.title)
+                            put("ch", resolved.channel)
+                            put("play", true)
+                            put("cur", 0)
+                            put("dur", resolved.durationSec)
+                        }.toString()
+                        lastNowJson = nJson
+                        bandApps.send(PACKAGE, nJson)
+                        if (resolved.related.isNotEmpty()) {
+                            sendFeedToBand(resolved.related, sendThumbs = false)
+                        }
+                    }
+                    p.playStream(resolved.videoUrl, resolved.audioUrl, loop = isShort)
+                    _status.update { it.copy(nowPlaying = resolved.title) }
+                    appendLog("Playing: ${resolved.title}")
+                }
+            }.onFailure { err ->
+                appendLog("Resolve failed ($videoId): ${err.message}")
+            }
+        }
+    }
+
+    private fun pushCurrentDetails() {
+        val v = currentVideo ?: return
+        io.execute {
+            val comments = YouTubeBackend.fetchComments(v.id, 4)
+            val json = JSONObject().apply {
+                put("t", "details")
+                put("desc", v.description)
+                put("views", v.views)
+                put("likes", v.likes)
+                put("comments", JSONArray(comments))
+            }.toString()
+            main.post { bandApps.send(PACKAGE, json) }
+        }
+    }
+
+    private fun sendFeedToBand(items: List<FeedItem>, sendThumbs: Boolean = true) {
+        val arr = JSONArray()
+        for (it in items) {
+            arr.put(JSONObject().apply {
+                put("id", it.id)
+                put("title", it.title)
+                put("channel", it.channel)
+                put("duration", it.duration)
+                put("demo", false)
+            })
+        }
+        val payload = JSONObject().apply {
+            put("t", "feed")
+            put("items", arr)
+        }.toString()
+        bandApps.send(PACKAGE, payload)
+
+        if (sendThumbs) {
+            pendingThumbs.clear()
+            items.forEachIndexed { i, item -> pendingThumbs.add(i to item.id) }
+            sendingThumb = false
+            pumpNextThumbnail()
+        }
+    }
+
+    private fun pumpNextThumbnail() {
+        if (sendingThumb || pendingThumbs.isEmpty() || streamActive) return
+        val (idx, vid) = pendingThumbs.removeAt(0)
+        sendingThumb = true
+        thumbStartedAt = System.currentTimeMillis()
+        io.execute {
+            val jpeg = downloadThumbJpeg(vid, 196, 110, 32)
+            main.post {
+                if (jpeg != null && bandApps.isConnected() && !streamActive) {
+                    bandApps.send(PACKAGE, "T|$idx|" + Base64.encodeToString(stripApp(jpeg), Base64.NO_WRAP))
+                } else {
+                    sendingThumb = false
+                    pumpNextThumbnail()
+                }
+            }
+        }
+    }
+
+    private fun pushVideoThumbAsFirstFrame(vid: String, isShort: Boolean) {
+        val w = 212
+        val h = if (isShort) 376 else 120
+        io.execute {
+            val jpeg = downloadThumbJpeg(vid, w, h, 30)
+            main.post {
+                if (jpeg != null && bandApps.isConnected() && streamActive) {
+                    sendFrame(jpeg)
+                }
+            }
+        }
+    }
+
+    private fun downloadThumbJpeg(vid: String, w: Int, h: Int, quality: Int): ByteArray? = runCatching {
+        val conn = URL("https://i.ytimg.com/vi/$vid/mqdefault.jpg").openConnection() as HttpURLConnection
+        conn.connectTimeout = 4000
+        conn.readTimeout = 4000
+        conn.inputStream.use { inp ->
+            val bmp = BitmapFactory.decodeStream(inp) ?: return null
+            val scale = maxOf(w.toFloat() / bmp.width, h.toFloat() / bmp.height)
+            val cw = (w / scale).toInt().coerceIn(1, bmp.width)
+            val ch = (h / scale).toInt().coerceIn(1, bmp.height)
+            val crop = Bitmap.createBitmap(bmp, (bmp.width - cw) / 2, (bmp.height - ch) / 2, cw, ch)
+            val scaled = Bitmap.createScaledBitmap(crop, w, h, true)
+            if (crop !== bmp && crop !== scaled) crop.recycle()
+            bmp.recycle()
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            scaled.recycle()
+            baos.toByteArray()
+        }
+    }.getOrNull()
+
+    private fun syncPlaybackState() {
+        val v = currentVideo ?: return
+        val p = player ?: return
+        p.getPositionSnapshot { playing, curSec, durSec ->
+            if (streamMode == "shorts") return@getPositionSnapshot
+            val json = JSONObject().apply {
+                put("t", "now")
+                put("id", v.id)
+                put("title", v.title)
+                put("ch", v.channel)
+                put("play", playing)
+                put("cur", curSec)
+                put("dur", if (durSec > 0) durSec else v.durationSec)
+            }.toString()
+            if (json != lastNowJson) {
+                lastNowJson = json
+                bandApps.send(PACKAGE, json)
+            }
+        }
+    }
+
+    private fun expireFrames() {
+        val now = System.currentTimeMillis()
+        val before = inFlight.size
+        inFlight.values.removeAll { now - it > 1600L }
+        if (inFlight.size < before) {
+            statLost += before - inFlight.size
+            lastJpeg = null
+        }
+        pipeFull = inFlight.size >= WINDOW
+    }
+
+    private fun sendFrame(jpeg: ByteArray) {
+        expireFrames()
+        if (pipeFull) return
+        val small = stripApp(jpeg)
+        if (small.contentEquals(lastJpeg)) return
+        val fid = frameSeq.incrementAndGet().toString()
+        val msg = "V|$fid|" + Base64.encodeToString(small, Base64.NO_WRAP)
+        if (bandApps.send(PACKAGE, msg)) {
+            inFlight[fid] = System.currentTimeMillis()
+            lastJpeg = small
+            statBytes += msg.length
+            pipeFull = inFlight.size >= WINDOW
+        }
+    }
+
+    private fun stripApp(j: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(j.size)
+        out.write(j, 0, 2)
+        var i = 2
+        while (i + 4 <= j.size && j[i] == 0xFF.toByte()) {
+            val m = j[i + 1].toInt() and 0xFF
+            if (m == 0xDA) break
+            val len = ((j[i + 2].toInt() and 0xFF) shl 8) or (j[i + 3].toInt() and 0xFF)
+            if (i + 2 + len > j.size) break
+            if (m !in 0xE1..0xEF) out.write(j, i, len + 2)
+            i += len + 2
+        }
+        out.write(j, i, j.size - i)
+        return out.toByteArray()
+    }
+
+    private fun showStats() {
+        val now = System.currentTimeMillis()
+        val secs = (now - statSince) / 1000.0
+        if (secs < 2.0) return
+        val ack = if (statAcks > 0) statRtt / statAcks else 0L
+        val line = String.format(
+            Locale.US,
+            "%.1f fps · %.1f KB/s · ack %d ms · lost %d",
+            statAcks / secs,
+            statBytes / 1024.0 / secs,
+            ack,
+            statLost,
+        )
+        _status.update { it.copy(statsLine = line) }
+        statAcks = 0
+        statBytes = 0
+        statRtt = 0L
+        statSince = now
+    }
+
+    private fun adjustVol(dir: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+    }
+
+    private fun appendLog(msg: String) {
+        val line = "${logFmt.format(Date())} $msg"
+        val snap = synchronized(logBuf) {
+            logBuf.addLast(line)
+            while (logBuf.size > 40) logBuf.removeFirst()
+            logBuf.toList()
+        }
+        _status.update { it.copy(logs = snap) }
+    }
+
+    fun report(): List<String> = listOf(
+        "BandTube: connected=${_status.value.bandConnected}, streaming=${_status.value.streaming}, stats=${_status.value.statsLine}",
+    )
+}
