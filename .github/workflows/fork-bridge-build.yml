@@ -1,0 +1,37 @@
+name: Build OpenMemeBand Bridge APK
+
+on:
+  push:
+    branches: [ feat/interconnect-bridge ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          node: "false"
+          save-cache: "false"
+
+      - name: Lint, test, and build APK
+        run: ./gradlew --no-configuration-cache ktlintCheck :protocol:test :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/openmemeband-bridge-v1.apk
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bridge-v1
+          name: OpenMemeBand Bridge v1
+          prerelease: true
+          files: out/openmemeband-bridge-v1.apk
