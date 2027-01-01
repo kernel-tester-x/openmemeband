@@ -12,6 +12,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.VideoStream
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
@@ -20,6 +21,12 @@ data class FeedItem(
     val title: String,
     val channel: String,
     val duration: String
+)
+
+data class StreamCandidate(
+    val videoUrl: String,
+    val audioUrl: String?,
+    val label: String,
 )
 
 data class ResolvedVideo(
@@ -32,6 +39,7 @@ data class ResolvedVideo(
     val description: String,
     val videoUrl: String,
     val audioUrl: String?,
+    val candidates: List<StreamCandidate>,
     val related: List<FeedItem>
 )
 
@@ -153,48 +161,90 @@ object YouTubeBackend {
         return if (shorts.size >= 4) shorts else (shorts + fallback.filter { f -> shorts.none { it.id == f.id } }).take(limit)
     }
 
+    private fun shortEdge(s: VideoStream): Int {
+        val w = s.width
+        val h = s.height
+        return when {
+            w > 0 && h > 0 -> minOf(w, h)
+            h > 0 -> h
+            w > 0 -> w
+            else -> 360
+        }
+    }
+
+    private fun codecRank(s: VideoStream): Int {
+        val codec = s.codec ?: ""
+        val mime = s.format?.mimeType ?: ""
+        return when {
+            codec.startsWith("avc", ignoreCase = true) -> 0
+            mime.contains("mp4", ignoreCase = true) && !codec.startsWith("av01", ignoreCase = true) -> 1
+            codec.startsWith("vp9", ignoreCase = true) || mime.contains("webm", ignoreCase = true) -> 2
+            codec.startsWith("av01", ignoreCase = true) -> 3
+            else -> 4
+        }
+    }
+
+    private fun rankStreams(streams: List<VideoStream>): List<VideoStream> =
+        streams
+            .filter { it.isUrl && !it.content.isNullOrBlank() }
+            .sortedWith(
+                compareBy<VideoStream>(
+                    { codecRank(it) },
+                    { if (shortEdge(it) in 144..480) 0 else 1 },
+                    { shortEdge(it) }
+                )
+            )
+
     fun resolveVideo(videoId: String): ResolvedVideo {
         ensureInit()
         val url = "https://www.youtube.com/watch?v=$videoId"
         val info = StreamInfo.getInfo(ServiceList.YouTube, url)
 
-        val muxed = info.videoStreams
+        val candidates = ArrayList<StreamCandidate>(6)
+        val seenKeys = HashSet<String>()
+        fun addCandidate(vUrl: String?, aUrl: String?, label: String) {
+            if (vUrl.isNullOrBlank()) return
+            val key = "$vUrl|${aUrl.orEmpty()}"
+            if (seenKeys.add(key) && candidates.size < 6) {
+                candidates.add(StreamCandidate(vUrl, aUrl, label))
+            }
+        }
+
+        val rankedMuxed = rankStreams(info.videoStreams)
+        rankedMuxed.take(2).forEachIndexed { idx, s ->
+            addCandidate(s.content, null, "muxed#${idx + 1} ${shortEdge(s)}p")
+        }
+
+        val rankedVideoOnly = rankStreams(info.videoOnlyStreams)
+        val bestAudio = info.audioStreams
             .filter { it.isUrl && !it.content.isNullOrBlank() }
             .sortedWith(
-                compareBy<org.schabi.newpipe.extractor.stream.VideoStream>(
-                    { if (it.format?.mimeType?.contains("mp4", true) == true) 0 else 1 },
-                    { if (it.height in 144..360) 0 else 1 },
-                    { it.height }
+                compareBy(
+                    { if (it.format?.mimeType?.contains("mp4", true) == true || it.format?.mimeType?.contains("m4a", true) == true) 0 else 1 },
+                    { it.averageBitrate }
                 )
             )
             .firstOrNull()
 
-        var chosenVideoUrl = muxed?.content
-        var chosenAudioUrl: String? = null
-
-        if (chosenVideoUrl.isNullOrBlank()) {
-            val vOnly = info.videoOnlyStreams
-                .filter { it.isUrl && !it.content.isNullOrBlank() }
-                .sortedWith(
-                    compareBy<org.schabi.newpipe.extractor.stream.VideoStream>(
-                        { if (it.format?.mimeType?.contains("mp4", true) == true) 0 else 1 },
-                        { if (it.height in 144..360) 0 else 1 },
-                        { it.height }
-                    )
-                )
-                .firstOrNull()
-            val aOnly = info.audioStreams
-                .filter { it.isUrl && !it.content.isNullOrBlank() }
-                .sortedBy { it.averageBitrate }
-                .firstOrNull()
-            chosenVideoUrl = vOnly?.content
-            chosenAudioUrl = aOnly?.content
+        val firstVOnly = rankedVideoOnly.firstOrNull()
+        if (firstVOnly != null) {
+            if (bestAudio != null) {
+                addCandidate(firstVOnly.content, bestAudio.content, "av ${shortEdge(firstVOnly)}p")
+            }
+            addCandidate(firstVOnly.content, null, "video-only ${shortEdge(firstVOnly)}p")
+        }
+        val altVOnly = rankedVideoOnly.firstOrNull { it.content != firstVOnly?.content }
+        if (altVOnly != null) {
+            addCandidate(altVOnly.content, null, "alt-video ${shortEdge(altVOnly)}p")
         }
 
-        if (chosenVideoUrl.isNullOrBlank()) {
-            chosenVideoUrl = info.hlsUrl
+        val hls = info.hlsUrl
+        if (!hls.isNullOrBlank()) {
+            addCandidate(hls, null, "hls")
         }
-        require(!chosenVideoUrl.isNullOrBlank()) { "No playable stream URL for $videoId" }
+
+        require(candidates.isNotEmpty()) { "No playable stream URL for $videoId" }
+        val primary = candidates.first()
 
         val related = extractFeedItems(info.relatedItems, 6)
         val desc = cleanForBand(info.description?.content ?: "").take(260)
@@ -207,23 +257,24 @@ object YouTubeBackend {
             views = formatCount(info.viewCount, "views"),
             likes = formatCount(info.likeCount, ""),
             description = desc,
-            videoUrl = chosenVideoUrl,
-            audioUrl = chosenAudioUrl,
+            videoUrl = primary.videoUrl,
+            audioUrl = primary.audioUrl,
+            candidates = candidates,
             related = related
         )
     }
 
-    fun fetchComments(videoId: String, limit: Int = 4): List<String> {
+    fun fetchComments(videoId: String, limit: Int = 20): List<String> {
         ensureInit()
         return runCatching {
             val url = "https://www.youtube.com/watch?v=$videoId"
             val info = CommentsInfo.getInfo(ServiceList.YouTube, url)
             info.relatedItems.take(limit).mapNotNull { item ->
                 val text = cleanForBand(item.commentText?.content ?: "")
-                if (text.length > 2) {
-                    val who = cleanForBand(item.uploaderName ?: "").take(16)
+                if (text.length > 1) {
+                    val who = cleanForBand(item.uploaderName ?: "").take(18)
                     val line = if (who.isNotEmpty()) "$who: $text" else text
-                    line.take(90)
+                    line.take(130)
                 } else {
                     null
                 }
@@ -251,12 +302,35 @@ object YouTubeBackend {
         return out
     }
 
-    /** Strips HTML tags, decodes HTML entities, and removes unsupported emoji glyphs that render as boxes on Mi Band 10. */
+    private fun extractVideoId(url: String): String? {
+        val m = idPattern.matcher(url)
+        return if (m.find()) m.group(1) else null
+    }
+
+    private fun formatDuration(sec: Long): String {
+        if (sec <= 0L) return ""
+        val h = sec / 3600L
+        val m = (sec % 3600L) / 60L
+        val s = sec % 60L
+        return if (h > 0L) String.format("%d:%02d:%02d", h, m, s)
+        else String.format("%d:%02d", m, s)
+    }
+
+    private fun formatCount(n: Long, suffix: String): String {
+        if (n < 0L) return if (suffix.isEmpty()) "Like" else ""
+        val core = when {
+            n >= 1_000_000_000L -> String.format("%.1fB", n / 1_000_000_000.0)
+            n >= 1_000_000L -> String.format("%.1fM", n / 1_000_000.0)
+            n >= 1_000L -> String.format("%.1fK", n / 1_000.0)
+            else -> n.toString()
+        }
+        return if (suffix.isEmpty()) core else "$core $suffix"
+    }
+
     private fun cleanForBand(raw: String): String {
         if (raw.isEmpty()) return ""
-        var s = raw
-            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("<[^>]+>"), " ")
+        val noTags = raw.replace(Regex("<[^>]*>"), " ")
+        var s = noTags
             .replace("&amp;", "&")
             .replace("&apos;", "'")
             .replace("&#39;", "'")
@@ -265,49 +339,21 @@ object YouTubeBackend {
             .replace("&gt;", ">")
             .replace("&nbsp;", " ")
         s = numericEntityPattern.replace(s) { m ->
-            val code = m.groupValues[1]
-            val cp = runCatching {
-                if (code.startsWith("x", ignoreCase = true)) code.substring(1).toInt(16) else code.toInt()
-            }.getOrNull()
-            if (cp != null && cp in 32..0xD7FF) cp.toChar().toString() else " "
+            val token = m.groupValues[1]
+            val code = if (token.startsWith("x", true)) token.drop(1).toIntOrNull(16) else token.toIntOrNull(10)
+            if (code != null && code in 32..0xFFFF) code.toChar().toString() else ""
         }
         val sb = StringBuilder(s.length)
         var i = 0
         while (i < s.length) {
             val cp = s.codePointAt(i)
-            val count = Character.charCount(cp)
-            val skip = cp >= 0x10000 ||
+            val charCount = Character.charCount(cp)
+            val skip = cp > 0xFFFF ||
                 cp == 0xFE0E || cp == 0xFE0F || cp == 0x200D ||
-                cp in 0x2600..0x27BF || cp in 0x2300..0x23FF
-            if (!skip) {
-                sb.appendCodePoint(cp)
-            }
-            i += count
+                cp in 0x2600..0x27BF
+            if (!skip) sb.appendCodePoint(cp)
+            i += charCount
         }
         return sb.toString().replace(Regex("\\s+"), " ").trim()
-    }
-
-    private fun extractVideoId(url: String): String? {
-        val m = idPattern.matcher(url)
-        return if (m.find()) m.group(1) else null
-    }
-
-    private fun formatDuration(sec: Long): String {
-        if (sec <= 0L) return ""
-        val h = sec / 3600
-        val m = (sec % 3600) / 60
-        val s = sec % 60
-        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
-    }
-
-    private fun formatCount(n: Long, suffix: String): String {
-        if (n <= 0L) return if (suffix.isEmpty()) "Like" else ""
-        val base = when {
-            n >= 1_000_000_000L -> String.format("%.1fB", n / 1_000_000_000.0)
-            n >= 1_000_000L -> String.format("%.1fM", n / 1_000_000.0)
-            n >= 1_000L -> String.format("%.1fK", n / 1_000.0)
-            else -> n.toString()
-        }
-        return if (suffix.isEmpty()) base else "$base $suffix"
     }
 }

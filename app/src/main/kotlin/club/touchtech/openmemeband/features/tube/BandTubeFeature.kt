@@ -45,7 +45,8 @@ class BandTubeFeature(
 
     companion object {
         const val PACKAGE = "com.marvis.bandtube"
-        private const val WINDOW = 2
+        private const val WINDOW = 1
+        private const val MAX_DETAILS_BYTES = 4200
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -164,8 +165,9 @@ class BandTubeFeature(
         openSeq.incrementAndGet()
         streamActive = false
         userPaused = false
+        hasVideoFrameForOpen = false
         player?.streaming = false
-        player?.pause()
+        player?.stopAndClear()
         inFlight.clear()
         pipeFull = false
         _status.update { it.copy(streaming = false, statsLine = "Stopped") }
@@ -187,6 +189,7 @@ class BandTubeFeature(
         openSeq.incrementAndGet()
         streamActive = false
         userPaused = false
+        hasVideoFrameForOpen = false
         player?.streaming = false
         player?.pause()
         inFlight.clear()
@@ -272,7 +275,9 @@ class BandTubeFeature(
                 if (!userPaused) {
                     p.play()
                 }
-                p.requestImmediateFrame()
+                if (hasVideoFrameForOpen) {
+                    p.requestImmediateFrame()
+                }
                 _status.update { it.copy(streaming = true) }
             }
             "STREAM_OFF", "STOP_STREAM" -> {
@@ -302,13 +307,17 @@ class BandTubeFeature(
                 fullscreen = arg == "1"
                 updatePlayerMode()
                 resetFramePipeline()
-                player?.requestImmediateFrame()
+                if (hasVideoFrameForOpen) {
+                    player?.requestImmediateFrame()
+                }
             }
             "ROTATE_FS" -> {
                 val p = ensurePlayer()
                 p.fsRotate270 = !p.fsRotate270
                 resetFramePipeline()
-                p.requestImmediateFrame()
+                if (hasVideoFrameForOpen) {
+                    p.requestImmediateFrame()
+                }
                 appendLog("Fullscreen rotation: ${if (p.fsRotate270) "270°" else "90°"}")
             }
             "PLAY_PAUSE" -> {
@@ -319,7 +328,9 @@ class BandTubeFeature(
                     lastShortJson = ""
                     if (nowPlaying && streamActive) {
                         p.streaming = true
-                        p.requestImmediateFrame()
+                        if (hasVideoFrameForOpen) {
+                            p.requestImmediateFrame()
+                        }
                     }
                     syncPlaybackState()
                 }
@@ -327,7 +338,7 @@ class BandTubeFeature(
             "SEEK" -> ensurePlayer().seekBySeconds(arg.toIntOrNull() ?: 0)
             "SEEK_BACK" -> ensurePlayer().seekBySeconds(-10)
             "SEEK_FWD" -> ensurePlayer().seekBySeconds(10)
-            "GET_DETAILS" -> pushCurrentDetails()
+            "GET_DETAILS" -> pushCurrentDetails(openSeq.get())
             "VOL_UP" -> adjustVol(AudioManager.ADJUST_RAISE)
             "VOL_DOWN" -> adjustVol(AudioManager.ADJUST_LOWER)
         }
@@ -376,6 +387,10 @@ class BandTubeFeature(
     }
 
     private fun openShortsFeed(forceRefresh: Boolean = false) {
+        val p = ensurePlayer()
+        p.stopAndClear()
+        currentVideo = null
+        hasVideoFrameForOpen = false
         streamMode = "shorts"
         updatePlayerMode()
         io.execute {
@@ -416,6 +431,9 @@ class BandTubeFeature(
     private fun openVideoById(videoId: String, isShort: Boolean) {
         val seq = openSeq.incrementAndGet()
         val p = ensurePlayer()
+        // Immediately stop the previous video and wipe cached state so old frames/titles/comments never bleed over.
+        p.stopAndClear()
+        currentVideo = null
         streamMode = if (isShort) "shorts" else "video"
         streamActive = true
         userPaused = false
@@ -426,6 +444,15 @@ class BandTubeFeature(
         lastNowJson = ""
         lastShortJson = ""
         _status.update { it.copy(streaming = true) }
+
+        val emptyDetails = JSONObject().apply {
+            put("t", "details")
+            put("desc", "")
+            put("views", "")
+            put("likes", "Like")
+            put("comments", JSONArray())
+        }.toString()
+        bandApps.send(PACKAGE, emptyDetails)
 
         pushVideoThumbAsFirstFrame(videoId, isShort, seq)
         appendLog("Resolving $videoId...")
@@ -464,12 +491,13 @@ class BandTubeFeature(
                             sendFeedToBand(resolved.related, sendThumbs = false)
                         }
                     }
-                    p.playStream(resolved.videoUrl, resolved.audioUrl, loop = isShort)
+                    p.playCandidates(resolved.candidates, loop = isShort)
                     if (!streamActive || userPaused) {
                         p.pause()
                     }
                     _status.update { it.copy(nowPlaying = resolved.title) }
-                    appendLog("Playing: ${resolved.title}")
+                    appendLog("Playing: ${resolved.title} (${resolved.candidates.size} streams)")
+                    pushCurrentDetails(seq)
                 }
             }.onFailure { err ->
                 if (seq == openSeq.get()) {
@@ -479,18 +507,33 @@ class BandTubeFeature(
         }
     }
 
-    private fun pushCurrentDetails() {
+    private fun pushCurrentDetails(forSeq: Int) {
         val v = currentVideo ?: return
+        val vid = v.id
         io.execute {
-            val comments = YouTubeBackend.fetchComments(v.id, 4)
-            val json = JSONObject().apply {
+            val comments = YouTubeBackend.fetchComments(vid, 20)
+            val arr = JSONArray()
+            val baseObj = JSONObject().apply {
                 put("t", "details")
                 put("desc", v.description)
                 put("views", v.views)
                 put("likes", v.likes)
-                put("comments", JSONArray(comments))
-            }.toString()
-            main.post { bandApps.send(PACKAGE, json) }
+                put("comments", arr)
+            }
+            // Fit as many comments as safely stay under Interconnect's single-message size budget.
+            var approxBytes = baseObj.toString().encodeToByteArray().size
+            for (c in comments) {
+                val cBytes = c.encodeToByteArray().size + 6
+                if (approxBytes + cBytes > MAX_DETAILS_BYTES && arr.length() >= 4) break
+                arr.put(c)
+                approxBytes += cBytes
+            }
+            val json = baseObj.toString()
+            main.post {
+                if (forSeq == openSeq.get() && currentVideo?.id == vid) {
+                    bandApps.send(PACKAGE, json)
+                }
+            }
         }
     }
 
@@ -525,7 +568,7 @@ class BandTubeFeature(
         sendingThumb = true
         thumbStartedAt = System.currentTimeMillis()
         io.execute {
-            val jpeg = downloadThumbJpeg(vid, 160, 90, 32)
+            val jpeg = downloadThumbJpeg(vid, 144, 81, 30)
             main.post {
                 if (jpeg != null && bandApps.isConnected() && !streamActive) {
                     bandApps.send(PACKAGE, "T|$idx|" + Base64.encodeToString(stripApp(jpeg), Base64.NO_WRAP))
@@ -538,10 +581,10 @@ class BandTubeFeature(
     }
 
     private fun pushVideoThumbAsFirstFrame(vid: String, isShort: Boolean, seq: Int) {
-        val w = if (isShort) 144 else 160
-        val h = if (isShort) 256 else 90
+        val w = if (isShort) 108 else 144
+        val h = if (isShort) 192 else 81
         io.execute {
-            val jpeg = downloadThumbJpeg(vid, w, h, 28)
+            val jpeg = downloadThumbJpeg(vid, w, h, 26)
             main.post {
                 if (jpeg != null &&
                     seq == openSeq.get() &&
@@ -580,6 +623,7 @@ class BandTubeFeature(
         val p = player ?: return
         p.getPositionSnapshot { playing, curSec, durSec ->
             if (streamMode == "shorts") return@getPositionSnapshot
+            if (currentVideo?.id != v.id) return@getPositionSnapshot
             val json = JSONObject().apply {
                 put("t", "now")
                 put("id", v.id)
@@ -599,7 +643,7 @@ class BandTubeFeature(
     private fun expireFrames() {
         val now = System.currentTimeMillis()
         val before = inFlight.size
-        inFlight.values.removeAll { now - it > 1200L }
+        inFlight.values.removeAll { now - it > 1500L }
         if (inFlight.size < before) {
             statLost += before - inFlight.size
             lastJpeg = null

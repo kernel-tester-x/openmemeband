@@ -34,7 +34,7 @@ import java.nio.FloatBuffer
  *
  * Uses GPU hardware YUV->RGBA conversion via `samplerExternalOES` instead of `ImageReader(RGBA_8888)`,
  * avoiding Qualcomm/MediaCodec YUV-buffer segfaults and garbled frames while cropping and rotating
- * directly into Vela-safe Mi Band 10 frame sizes (`160x90` portrait, `144x256` shorts/fullscreen).
+ * directly into Mi Band 10 RAM-safe frame sizes (`144x81` portrait, `108x192` shorts/fullscreen).
  */
 class HeadlessPlayer(
     context: Context,
@@ -50,6 +50,13 @@ class HeadlessPlayer(
     private val glHandler = Handler(glThread.looper)
 
     private var player: ExoPlayer? = null
+
+    // Multi-candidate stream fallback state (accessed on main)
+    private var activeCandidates: List<StreamCandidate> = emptyList()
+    private var candidateIndex: Int = 0
+    private var activeLoop: Boolean = false
+    private var streamGeneration: Int = 0
+    private var firstFrameWatchdog: Runnable? = null
 
     // GL state (accessed strictly on glThread)
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -96,12 +103,23 @@ class HeadlessPlayer(
     @Volatile private var videoH: Int = 180
     @Volatile private var lastCaptureMs: Long = 0L
 
-    private val dataSourceFactory = DefaultHttpDataSource.Factory()
-        .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")
-        .setAllowCrossProtocolRedirects(true)
+    private fun userAgentFor(url: String): String = when {
+        url.contains("c=IOS", ignoreCase = true) ->
+            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"
+        url.contains("c=ANDROID", ignoreCase = true) ->
+            "com.google.android.youtube/19.29.37 (Linux; U; Android 14)"
+        else ->
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+    }
 
-    private val mediaSourceFactory = DefaultMediaSourceFactory(appCtx)
-        .setDataSourceFactory(dataSourceFactory)
+    private fun mediaSourceFactoryFor(url: String): DefaultMediaSourceFactory {
+        val ds = DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgentFor(url))
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(12_000)
+            .setAllowCrossProtocolRedirects(true)
+        return DefaultMediaSourceFactory(appCtx).setDataSourceFactory(ds)
+    }
 
     fun init() {
         main.post {
@@ -138,6 +156,7 @@ class HeadlessPlayer(
                     override fun onPlayerError(error: PlaybackException) {
                         val cause = error.cause?.message?.take(60) ?: ""
                         onLog("ExoPlayer error: ${error.errorCodeName} $cause".trim())
+                        tryNextCandidate("error ${error.errorCodeName}")
                     }
                 })
             }
@@ -188,7 +207,7 @@ class HeadlessPlayer(
                 return
             }
 
-            ensurePbufferSize(160, 90)
+            ensurePbufferSize(144, 81)
 
             glProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
             posLoc = GLES20.glGetAttribLocation(glProgram, "aPos")
@@ -212,8 +231,9 @@ class HeadlessPlayer(
                     texture.getTransformMatrix(stMatrix)
                     hasFrame = true
                     if (!streaming || !canSendFrame()) return@setOnFrameAvailableListener
+                    val minInterval = if (mode == FrameMode.PORTRAIT) 150L else 200L
                     val now = System.currentTimeMillis()
-                    if (now - lastCaptureMs < 90L) return@setOnFrameAvailableListener
+                    if (now - lastCaptureMs < minInterval) return@setOnFrameAvailableListener
                     lastCaptureMs = now
                     renderAndEmitCurrentFrame()
                 } catch (e: Exception) {
@@ -253,9 +273,9 @@ class HeadlessPlayer(
     private fun renderAndEmitCurrentFrame() {
         val curMode = mode
         val (outW, outH) = when (curMode) {
-            FrameMode.PORTRAIT -> 160 to 90
-            FrameMode.SHORTS -> 144 to 256
-            FrameMode.FULLSCREEN -> 144 to 256
+            FrameMode.PORTRAIT -> 144 to 81
+            FrameMode.SHORTS -> 108 to 192
+            FrameMode.FULLSCREEN -> 108 to 192
         }
         ensurePbufferSize(outW, outH)
 
@@ -289,7 +309,7 @@ class HeadlessPlayer(
                 u1, v0,  // TR -> bottom-right of video
             )
             !fsRotate270 -> floatArrayOf(
-                // 90° clockwise rotation onto 144x256 portrait screen
+                // 90° clockwise rotation onto 108x192 portrait screen
                 u0, v0,  // BL (Bitmap top-left)     <- video bottom-left
                 u0, v1,  // BR (Bitmap top-right)    <- video top-left
                 u1, v0,  // TL (Bitmap bottom-left)  <- video bottom-right
@@ -330,11 +350,11 @@ class HeadlessPlayer(
         buf.rewind()
         bmp.copyPixelsFromBuffer(buf)
 
-        val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(36, 28, 22, 16) else intArrayOf(30, 24, 18, 13)
-        val maxBytes = if (curMode == FrameMode.PORTRAIT) 4200 else 5200
+        val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(34, 26, 20, 14) else intArrayOf(28, 22, 16, 12)
+        val maxBytes = if (curMode == FrameMode.PORTRAIT) 3200 else 3600
         var jpeg: ByteArray? = null
         for (q in qualities) {
-            val baos = ByteArrayOutputStream(4096)
+            val baos = ByteArrayOutputStream(3072)
             bmp.compress(Bitmap.CompressFormat.JPEG, q, baos)
             val bytes = baos.toByteArray()
             jpeg = bytes
@@ -349,26 +369,88 @@ class HeadlessPlayer(
         }
     }
 
-    fun playStream(videoUrl: String, audioUrl: String?, loop: Boolean) {
+    /** Stops the current video and clears any cached GPU frame so old videos never leak into new ones. */
+    fun stopAndClear() {
         hasFrame = false
         loggedFirstFrame = false
         lastCaptureMs = 0L
         main.post {
-            val exo = player ?: return@post
-            exo.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            if (audioUrl.isNullOrBlank()) {
-                val src = mediaSourceFactory.createMediaSource(MediaItem.fromUri(videoUrl))
-                exo.setMediaSource(src)
-            } else {
-                val vSrc = mediaSourceFactory.createMediaSource(MediaItem.fromUri(videoUrl))
-                val aSrc = mediaSourceFactory.createMediaSource(MediaItem.fromUri(audioUrl))
-                exo.setMediaSource(MergingMediaSource(vSrc, aSrc))
-            }
-            exo.volume = if (muted) 0f else 1f
-            exo.prepare()
-            exo.playWhenReady = true
-            exo.play()
+            streamGeneration++
+            cancelWatchdog()
+            activeCandidates = emptyList()
+            candidateIndex = 0
+            player?.stop()
+            player?.clearMediaItems()
         }
+    }
+
+    fun playCandidates(candidates: List<StreamCandidate>, loop: Boolean) {
+        if (candidates.isEmpty()) return
+        hasFrame = false
+        loggedFirstFrame = false
+        lastCaptureMs = 0L
+        main.post {
+            streamGeneration++
+            cancelWatchdog()
+            activeCandidates = candidates
+            candidateIndex = 0
+            activeLoop = loop
+            startCandidate(0, streamGeneration)
+        }
+    }
+
+    fun playStream(videoUrl: String, audioUrl: String?, loop: Boolean) {
+        playCandidates(listOf(StreamCandidate(videoUrl, audioUrl, "primary")), loop)
+    }
+
+    private fun startCandidate(idx: Int, gen: Int) {
+        val exo = player ?: return
+        val cand = activeCandidates.getOrNull(idx) ?: return
+        hasFrame = false
+        loggedFirstFrame = false
+        lastCaptureMs = 0L
+        onLog("Stream [${idx + 1}/${activeCandidates.size}]: ${cand.label}")
+        exo.repeatMode = if (activeLoop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        val vFactory = mediaSourceFactoryFor(cand.videoUrl)
+        if (cand.audioUrl.isNullOrBlank()) {
+            val src = vFactory.createMediaSource(MediaItem.fromUri(cand.videoUrl))
+            exo.setMediaSource(src)
+        } else {
+            val vSrc = vFactory.createMediaSource(MediaItem.fromUri(cand.videoUrl))
+            val aSrc = mediaSourceFactoryFor(cand.audioUrl).createMediaSource(MediaItem.fromUri(cand.audioUrl))
+            exo.setMediaSource(MergingMediaSource(vSrc, aSrc))
+        }
+        exo.volume = if (muted) 0f else 1f
+        exo.prepare()
+        exo.playWhenReady = true
+        exo.play()
+        scheduleWatchdog(idx, gen)
+    }
+
+    private fun scheduleWatchdog(idx: Int, gen: Int) {
+        cancelWatchdog()
+        val r = Runnable {
+            if (gen != streamGeneration || hasFrame || !streaming) return@Runnable
+            tryNextCandidate("no frame after 5s")
+        }
+        firstFrameWatchdog = r
+        main.postDelayed(r, 5000L)
+    }
+
+    private fun cancelWatchdog() {
+        firstFrameWatchdog?.let { main.removeCallbacks(it) }
+        firstFrameWatchdog = null
+    }
+
+    private fun tryNextCandidate(reason: String) {
+        val nextIdx = candidateIndex + 1
+        if (nextIdx >= activeCandidates.size) {
+            onLog("All ${activeCandidates.size} stream candidates failed ($reason)")
+            return
+        }
+        candidateIndex = nextIdx
+        onLog("Fallback -> #${nextIdx + 1} ($reason)")
+        startCandidate(nextIdx, streamGeneration)
     }
 
     fun play() {
@@ -422,6 +504,7 @@ class HeadlessPlayer(
 
     fun pause() {
         main.post {
+            cancelWatchdog()
             player?.playWhenReady = false
             player?.pause()
         }
@@ -443,6 +526,7 @@ class HeadlessPlayer(
     fun release() {
         streaming = false
         main.post {
+            cancelWatchdog()
             player?.setVideoSurface(null)
             player?.release()
             player = null
