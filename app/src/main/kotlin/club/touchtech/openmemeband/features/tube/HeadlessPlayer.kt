@@ -457,11 +457,15 @@ class HeadlessPlayer(
         val r = Runnable {
             if (gen != streamGeneration || !streaming) return@Runnable
             val exo = player
+            val playingIntent = exo != null && exo.playWhenReady
             val stuckBuffering = exo != null && exo.playbackState != Player.STATE_READY && emittedFrames <= 1
+            val frozenAtFrame1 = playingIntent && emittedFrames <= 1
             if (!hasFrame) {
                 tryNextCandidate("no frame after 6s")
             } else if (stuckBuffering) {
                 tryNextCandidate("stuck buffering on frame 1")
+            } else if (frozenAtFrame1) {
+                tryNextCandidate("frozen at frame 1 (READY)")
             }
         }
         firstFrameWatchdog = r

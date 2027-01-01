@@ -101,7 +101,8 @@ class BandTubeFeature(
             return out
         }
         private const val WINDOW = 1
-        private const val MAX_DETAILS_BYTES = 4200
+        private const val MAX_DETAILS_BYTES = 1200
+        private const val CHUNK_PACE_MS = 22L
         private const val PREFS = "band_tube_prefs"
         private const val KEY_QUALITY = "quality_mode"
     }
@@ -109,6 +110,7 @@ class BandTubeFeature(
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(2)
+    private val tx = Executors.newSingleThreadExecutor()
     private val frameSeq = AtomicInteger(0)
     private val openSeq = AtomicInteger(0)
     private val logFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -127,9 +129,6 @@ class BandTubeFeature(
     @Volatile private var pipeFull = false
     private val inFlight = LinkedHashMap<String, Long>()
     private var lastJpeg: ByteArray? = null
-    private var probed = false
-    private var probing = false
-    private var faSeen = 0
 
     private var statAcks = 0
     private var statBytes = 0
@@ -167,7 +166,6 @@ class BandTubeFeature(
                 if (streamActive) {
                     val lostBefore = statLost
                     expireFrames()
-                    // A paused video decodes no new frames, so resend the current one after a loss.
                     if (statLost > lostBefore) player?.requestImmediateFrame()
                     syncPlaybackState()
                     showStats()
@@ -222,52 +220,40 @@ class BandTubeFeature(
         val rtt = smoothedRttMs
         when (_status.value.quality) {
             TubeQuality.SAFE -> {
-                p.minIntervalPortraitMs = 170L
-                p.minIntervalFullMs = 220L
-                p.maxJpegBytesPortrait = 2800
-                p.maxJpegBytesFull = 3200
+                p.minIntervalPortraitMs = 450L
+                p.minIntervalFullMs = 550L
+                p.maxJpegBytesPortrait = 1800
+                p.maxJpegBytesFull = 2000
             }
             TubeQuality.BALANCED -> {
                 when {
-                    rtt < 95.0 -> {
-                        p.minIntervalPortraitMs = 115L
-                        p.minIntervalFullMs = 150L
-                        p.maxJpegBytesPortrait = 3000
-                        p.maxJpegBytesFull = 3400
-                    }
-                    rtt > 160.0 -> {
-                        p.minIntervalPortraitMs = 185L
-                        p.minIntervalFullMs = 230L
-                        p.maxJpegBytesPortrait = 2400
-                        p.maxJpegBytesFull = 2800
+                    rtt < 160.0 -> {
+                        p.minIntervalPortraitMs = 320L
+                        p.minIntervalFullMs = 400L
+                        p.maxJpegBytesPortrait = 2000
+                        p.maxJpegBytesFull = 2200
                     }
                     else -> {
-                        p.minIntervalPortraitMs = 140L
-                        p.minIntervalFullMs = 185L
-                        p.maxJpegBytesPortrait = 2800
-                        p.maxJpegBytesFull = 3200
+                        p.minIntervalPortraitMs = 450L
+                        p.minIntervalFullMs = 520L
+                        p.maxJpegBytesPortrait = 1800
+                        p.maxJpegBytesFull = 2000
                     }
                 }
             }
             TubeQuality.TURBO -> {
                 when {
-                    rtt < 110.0 -> {
-                        p.minIntervalPortraitMs = 90L
-                        p.minIntervalFullMs = 125L
-                        p.maxJpegBytesPortrait = 2500
-                        p.maxJpegBytesFull = 3000
-                    }
-                    rtt > 170.0 -> {
-                        p.minIntervalPortraitMs = 165L
-                        p.minIntervalFullMs = 210L
+                    rtt < 150.0 -> {
+                        p.minIntervalPortraitMs = 220L
+                        p.minIntervalFullMs = 280L
                         p.maxJpegBytesPortrait = 2200
-                        p.maxJpegBytesFull = 2600
+                        p.maxJpegBytesFull = 2400
                     }
                     else -> {
-                        p.minIntervalPortraitMs = 115L
-                        p.minIntervalFullMs = 150L
-                        p.maxJpegBytesPortrait = 2400
-                        p.maxJpegBytesFull = 2800
+                        p.minIntervalPortraitMs = 340L
+                        p.minIntervalFullMs = 420L
+                        p.maxJpegBytesPortrait = 1900
+                        p.maxJpegBytesFull = 2100
                     }
                 }
             }
@@ -416,7 +402,6 @@ class BandTubeFeature(
                 streamActive = true
                 p.streaming = true
                 resetFramePipeline()
-                if (!probed) runProbe()
                 if (!userPaused) {
                     p.play()
                 }
@@ -433,8 +418,6 @@ class BandTubeFeature(
                 pumpNextThumbnail()
             }
             "FA" -> {
-                // Log late and unknown ACKs too; they were silently ignored before.
-                if (faSeen++ < 30) appendLog("FA #$arg known=${inFlight.containsKey(arg)}")
                 inFlight[arg]?.let {
                     val sample = (System.currentTimeMillis() - it).coerceIn(10L, 2500L)
                     statRtt += sample
@@ -457,7 +440,7 @@ class BandTubeFeature(
                 expireFrames()
             }
             "FN" -> {
-                appendLog("Band got an incomplete frame $arg")
+                appendLog("Band incomplete frame $arg")
                 inFlight.remove(arg.substringBefore(':'))
                 lastJpeg = null
                 pipeFull = inFlight.size >= WINDOW
@@ -663,9 +646,7 @@ class BandTubeFeature(
                         }.toString()
                         lastNowJson = nJson
                         bandApps.send(PACKAGE, nJson)
-                        if (resolved.related.isNotEmpty()) {
-                            sendFeedToBand(resolved.related, sendThumbs = false)
-                        }
+                        // Skip sending related feed during active video start to avoid Vela queue/RAM spikes.
                     }
                     p.playCandidates(resolved.candidates, loop = isShort)
                     if (!streamActive || userPaused) {
@@ -752,10 +733,27 @@ class BandTubeFeature(
                 if (jpeg != null && bandApps.isConnected() && !streamActive) {
                     val b64 = Base64.encodeToString(stripApp(jpeg), Base64.NO_WRAP)
                     val packets = buildChunkedThumbMessages(idx, b64)
-                    val ok = packets.all { bandApps.send(PACKAGE, it) }
-                    if (!ok) {
-                        sendingThumb = false
-                        pumpNextThumbnail()
+                    tx.execute {
+                        var ok = true
+                        for (i in packets.indices) {
+                            if (streamActive || !bandApps.isConnected()) {
+                                ok = false
+                                break
+                            }
+                            if (!bandApps.send(PACKAGE, packets[i])) {
+                                ok = false
+                                break
+                            }
+                            if (i + 1 < packets.size) {
+                                runCatching { Thread.sleep(CHUNK_PACE_MS) }
+                            }
+                        }
+                        if (!ok) {
+                            main.post {
+                                sendingThumb = false
+                                pumpNextThumbnail()
+                            }
+                        }
                     }
                 } else {
                     sendingThumb = false
@@ -839,58 +837,53 @@ class BandTubeFeature(
         pipeFull = inFlight.size >= WINDOW
     }
 
-    /** One-off test: which sizes and formats reach the band's onmessage? Replies log as "Band -> PR tag:length". */
-    private fun runProbe() {
-        probed = true
-        probing = true
-        fun plain(tag: String, n: Int) = "PRB${tag}_".padEnd(n, 'x')
-        fun json(tag: String, n: Int) = JSONObject().put("t", "probe").put("d", plain(tag, n)).toString()
-        var at = 0L
-        for (n in listOf(100, 400, 1000, 2700)) {
-            for (msg in listOf(plain("P$n", n), json("J$n", n))) {
-                main.postDelayed({ bandApps.send(PACKAGE, msg) }, at)
-                at += 1500L
-            }
-        }
-        // Back-to-back bursts of 10, first plain, then JSON.
-        main.postDelayed({ repeat(10) { bandApps.send(PACKAGE, plain("B$it", 400)) } }, at)
-        at += 3000L
-        main.postDelayed({ repeat(10) { bandApps.send(PACKAGE, json("C$it", 400)) } }, at)
-        main.postDelayed({
-            probing = false
-            appendLog("Probe done")
-            player?.requestImmediateFrame()
-        }, at + 3000L)
-        appendLog("Probe started, about 20 s")
-    }
-
     private fun sendFrame(jpeg: ByteArray) {
         expireFrames()
-        if (pipeFull || probing) return
+        if (pipeFull) return
         val small = stripApp(jpeg)
         if (small.contentEquals(lastJpeg)) return
         val fid = frameSeq.incrementAndGet().toString()
         val b64 = Base64.encodeToString(small, Base64.NO_WRAP)
         val packets = buildChunkedFrameMessages(fid, b64)
-        var totalChars = 0
-        for (i in packets.indices) {
-            val pkt = packets[i]
-            if (!bandApps.send(PACKAGE, pkt)) {
-                if (!loggedFirstFrameSend) {
-                    loggedFirstFrameSend = true
-                    appendLog("Frame #$fid send failed at pkt ${i + 1}/${packets.size}")
-                }
-                return
-            }
-            totalChars += pkt.length
-        }
+        val seqAtStart = openSeq.get()
+        // Reserve the single in-flight slot immediately so no overlapping chunk burst can start.
         inFlight[fid] = System.currentTimeMillis()
         lastJpeg = small
-        statBytes += totalChars
         pipeFull = inFlight.size >= WINDOW
-        if (!loggedFirstFrameSend) {
-            loggedFirstFrameSend = true
-            appendLog("Sent frame #$fid (${packets.size - 2} chunks, ${small.size} B)")
+        tx.execute {
+            var totalChars = 0
+            for (i in packets.indices) {
+                if (!streamActive || !bandApps.isConnected() || seqAtStart != openSeq.get()) {
+                    main.post {
+                        inFlight.remove(fid)
+                        pipeFull = inFlight.size >= WINDOW
+                    }
+                    return@execute
+                }
+                val pkt = packets[i]
+                if (!bandApps.send(PACKAGE, pkt)) {
+                    main.post {
+                        inFlight.remove(fid)
+                        pipeFull = inFlight.size >= WINDOW
+                        if (!loggedFirstFrameSend) {
+                            loggedFirstFrameSend = true
+                            appendLog("Frame #$fid send failed at pkt ${i + 1}/${packets.size}")
+                        }
+                    }
+                    return@execute
+                }
+                totalChars += pkt.length
+                if (i + 1 < packets.size) {
+                    runCatching { Thread.sleep(CHUNK_PACE_MS) }
+                }
+            }
+            main.post {
+                statBytes += totalChars
+                if (!loggedFirstFrameSend) {
+                    loggedFirstFrameSend = true
+                    appendLog("Sent frame #$fid (${packets.size - 2} chunks, ${small.size} B)")
+                }
+            }
         }
     }
 

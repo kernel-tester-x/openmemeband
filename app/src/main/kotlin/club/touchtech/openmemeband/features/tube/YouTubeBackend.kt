@@ -211,6 +211,12 @@ object YouTubeBackend {
             }
         }
 
+        val hls = info.hlsUrl
+        val isLive = info.duration <= 0L
+        if (isLive && !hls.isNullOrBlank()) {
+            addCandidate(hls, null, "hls-live")
+        }
+
         val rankedMuxed = rankStreams(info.videoStreams)
         rankedMuxed.take(2).forEachIndexed { idx, s ->
             addCandidate(s.content, null, "muxed#${idx + 1} ${shortEdge(s)}p")
@@ -239,8 +245,7 @@ object YouTubeBackend {
             addCandidate(altVOnly.content, null, "alt-video ${shortEdge(altVOnly)}p")
         }
 
-        val hls = info.hlsUrl
-        if (!hls.isNullOrBlank()) {
+        if (!isLive && !hls.isNullOrBlank()) {
             addCandidate(hls, null, "hls")
         }
 
