@@ -56,6 +56,8 @@ import club.touchtech.openmemeband.features.FileJob
 import club.touchtech.openmemeband.features.MapsNavigation
 import club.touchtech.openmemeband.features.Picture
 import club.touchtech.openmemeband.features.QrCodes
+import club.touchtech.openmemeband.features.remote.BandRemoteFeature
+import club.touchtech.openmemeband.features.tube.BandTubeFeature
 import club.touchtech.openmemeband.lastSeen
 import club.touchtech.openmemeband.protocol.features.BandApp
 import club.touchtech.openmemeband.protocol.features.WatchFace
@@ -84,6 +86,8 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
     val fileName by vm.fileName.collectAsStateWithLifecycle()
     val bundledNav by vm.bundledNav.collectAsStateWithLifecycle()
     val bundledQr by vm.bundledQr.collectAsStateWithLifecycle()
+    val bundledRemote by vm.bundledRemote.collectAsStateWithLifecycle()
+    val bundledTube by vm.bundledTube.collectAsStateWithLifecycle()
     val previews by vm.facePreviews.collectAsStateWithLifecycle()
     val appIcons by vm.appIcons.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
@@ -104,6 +108,14 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
     }
     val installQr: () -> Unit = {
         vm.installBundled(bundledQr, Route.FacesApps)
+        scope.launch { list.animateScrollToItem(0) }
+    }
+    val installRemote: () -> Unit = {
+        vm.installBundled(bundledRemote, Route.FacesApps)
+        scope.launch { list.animateScrollToItem(0) }
+    }
+    val installTube: () -> Unit = {
+        vm.installBundled(bundledTube, Route.FacesApps)
         scope.launch { list.animateScrollToItem(0) }
     }
     CollectBandMessages(vm.messages)
@@ -188,6 +200,24 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
                                     onOpen = { navigator.push(Route.QrCodes) },
                                     onUpdate = installQr,
                                 )
+                            } else if (app.packageName == BandRemoteFeature.PACKAGE) {
+                                OurAppRow(
+                                    app, bundledRemote, appIcons[app.packageName], R.drawable.ic_phone_android,
+                                    name = stringResource(R.string.br_title),
+                                    sub = stringResource(R.string.br_settings_sub),
+                                    enabled = !working,
+                                    onOpen = { navigator.push(Route.BandRemote) },
+                                    onUpdate = installRemote,
+                                )
+                            } else if (app.packageName == BandTubeFeature.PACKAGE) {
+                                OurAppRow(
+                                    app, bundledTube, appIcons[app.packageName], R.drawable.ic_play_arrow,
+                                    name = stringResource(R.string.bt_title),
+                                    sub = stringResource(R.string.bt_settings_sub),
+                                    enabled = !working,
+                                    onOpen = { navigator.push(Route.BandTube) },
+                                    onUpdate = installTube,
+                                )
                             } else {
                                 AppRow(app, appIcons[app.packageName], enabled = !working) { confirmApp = app }
                             }
@@ -198,7 +228,9 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
         }
         val suggestNav = bundledNav != null && a.none { it.packageName == MapsNavigation.NAV_APP }
         val suggestQr = bundledQr != null && a.none { it.packageName == QrCodes.APP }
-        if (suggestNav || suggestQr) {
+        val suggestRemote = bundledRemote != null && a.none { it.packageName == BandRemoteFeature.PACKAGE }
+        val suggestTube = bundledTube != null && a.none { it.packageName == BandTubeFeature.PACKAGE }
+        if (suggestNav || suggestQr || suggestRemote || suggestTube) {
             item(key = "suggested-head") { SectionTitle(stringResource(R.string.band_suggested)) }
             item(key = "suggested") {
                 RowGroup {
@@ -212,6 +244,18 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
                         SuggestedAppRow(
                             stringResource(R.string.qrc_title), stringResource(R.string.qrc_app_desc),
                             appIcons[QrCodes.APP], R.drawable.ic_qr_code, enabled = !working, onInstall = installQr,
+                        )
+                    }
+                    if (suggestRemote) row {
+                        SuggestedAppRow(
+                            stringResource(R.string.br_title), stringResource(R.string.br_desc),
+                            appIcons[BandRemoteFeature.PACKAGE], R.drawable.ic_phone_android, enabled = !working, onInstall = installRemote,
+                        )
+                    }
+                    if (suggestTube) row {
+                        SuggestedAppRow(
+                            stringResource(R.string.bt_title), stringResource(R.string.bt_desc),
+                            appIcons[BandTubeFeature.PACKAGE], R.drawable.ic_play_arrow, enabled = !working, onInstall = installTube,
                         )
                     }
                 }
