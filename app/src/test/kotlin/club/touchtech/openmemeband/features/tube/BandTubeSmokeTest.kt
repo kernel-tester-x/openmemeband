@@ -11,6 +11,27 @@ import org.junit.Test
  */
 class BandTubeSmokeTest {
 
+
+    @Test
+    fun chunkedFrameAndThumbStayUnderVelaLimit() {
+        val fakeB64 = "A".repeat(2600)
+        val framePkts = BandTubeFeature.buildChunkedFrameMessages("42", fakeB64)
+        assertTrue(framePkts.first() == "FS|42|7")
+        assertTrue(framePkts.last() == "FE|42")
+        assertTrue(framePkts.all { it.length <= 420 })
+        val rebuiltFrame = framePkts.subList(1, framePkts.size - 1)
+            .joinToString("") { it.substringAfter("|").substringAfter("|").substringAfter("|") }
+        assertTrue(rebuiltFrame == fakeB64)
+
+        val thumbPkts = BandTubeFeature.buildChunkedThumbMessages(3, fakeB64)
+        assertTrue(thumbPkts.first() == "TS|3|7")
+        assertTrue(thumbPkts.last() == "TE|3")
+        assertTrue(thumbPkts.all { it.length <= 420 })
+        val rebuiltThumb = thumbPkts.subList(1, thumbPkts.size - 1)
+            .joinToString("") { it.substringAfter("|").substringAfter("|").substringAfter("|") }
+        assertTrue(rebuiltThumb == fakeB64)
+    }
+
     @Test
     fun qualityModeRoundTrip() {
         assertTrue(TubeQuality.fromId("safe") == TubeQuality.SAFE)

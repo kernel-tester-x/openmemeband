@@ -57,6 +57,49 @@ class BandTubeFeature(
 
     companion object {
         const val PACKAGE = "com.marvis.bandtube"
+        const val INTERCONNECT_CHUNK_CHARS = 380
+
+        internal fun buildChunkedFrameMessages(
+            fid: String,
+            b64: String,
+            chunkChars: Int = INTERCONNECT_CHUNK_CHARS,
+        ): List<String> {
+            val safeChunk = chunkChars.coerceAtLeast(64)
+            val total = ((b64.length + safeChunk - 1) / safeChunk).coerceAtLeast(1)
+            val out = ArrayList<String>(total + 2)
+            out.add("FS|$fid|$total")
+            var offset = 0
+            var idx = 0
+            while (offset < b64.length) {
+                val end = (offset + safeChunk).coerceAtMost(b64.length)
+                out.add("FD|$fid|$idx|${b64.substring(offset, end)}")
+                offset = end
+                idx++
+            }
+            out.add("FE|$fid")
+            return out
+        }
+
+        internal fun buildChunkedThumbMessages(
+            thumbIdx: Int,
+            b64: String,
+            chunkChars: Int = INTERCONNECT_CHUNK_CHARS,
+        ): List<String> {
+            val safeChunk = chunkChars.coerceAtLeast(64)
+            val total = ((b64.length + safeChunk - 1) / safeChunk).coerceAtLeast(1)
+            val out = ArrayList<String>(total + 2)
+            out.add("TS|$thumbIdx|$total")
+            var offset = 0
+            var idx = 0
+            while (offset < b64.length) {
+                val end = (offset + safeChunk).coerceAtMost(b64.length)
+                out.add("TD|$thumbIdx|$idx|${b64.substring(offset, end)}")
+                offset = end
+                idx++
+            }
+            out.add("TE|$thumbIdx")
+            return out
+        }
         private const val WINDOW = 1
         private const val MAX_DETAILS_BYTES = 4200
         private const val PREFS = "band_tube_prefs"
@@ -79,6 +122,8 @@ class BandTubeFeature(
     @Volatile private var fullscreen = false
     @Volatile private var userPaused = false
     @Volatile private var hasVideoFrameForOpen = false
+    private var loggedFirstFrameSend = false
+    private var loggedFirstFrameAck = false
     @Volatile private var pipeFull = false
     private val inFlight = LinkedHashMap<String, Long>()
     private var lastJpeg: ByteArray? = null
@@ -382,10 +427,14 @@ class BandTubeFeature(
             }
             "FA" -> {
                 inFlight[arg]?.let {
-                    val sample = (System.currentTimeMillis() - it).coerceIn(10L, 1500L)
+                    val sample = (System.currentTimeMillis() - it).coerceIn(10L, 2500L)
                     statRtt += sample
                     statAcks++
                     smoothedRttMs = smoothedRttMs * 0.75 + sample * 0.25
+                    if (!loggedFirstFrameAck) {
+                        loggedFirstFrameAck = true
+                        appendLog("Band ACK #$arg (${sample} ms)")
+                    }
                     player?.let { p -> applyAdaptivePacing(p) }
                 }
                 if (inFlight.containsKey(arg)) {
@@ -457,6 +506,8 @@ class BandTubeFeature(
         lastJpeg = null
         pipeFull = false
         sendingThumb = false
+        loggedFirstFrameSend = false
+        loggedFirstFrameAck = false
     }
 
     private fun loadHomeFeed(force: Boolean) {
@@ -684,7 +735,13 @@ class BandTubeFeature(
             val jpeg = downloadThumbJpeg(vid, 144, 81, 30)
             main.post {
                 if (jpeg != null && bandApps.isConnected() && !streamActive) {
-                    bandApps.send(PACKAGE, "T|$idx|" + Base64.encodeToString(stripApp(jpeg), Base64.NO_WRAP))
+                    val b64 = Base64.encodeToString(stripApp(jpeg), Base64.NO_WRAP)
+                    val packets = buildChunkedThumbMessages(idx, b64)
+                    val ok = packets.all { bandApps.send(PACKAGE, it) }
+                    if (!ok) {
+                        sendingThumb = false
+                        pumpNextThumbnail()
+                    }
                 } else {
                     sendingThumb = false
                     pumpNextThumbnail()
@@ -756,7 +813,7 @@ class BandTubeFeature(
     private fun expireFrames() {
         val now = System.currentTimeMillis()
         val before = inFlight.size
-        inFlight.values.removeAll { now - it > 1500L }
+        inFlight.values.removeAll { now - it > 2500L }
         if (inFlight.size < before) {
             statLost += before - inFlight.size
             lastJpeg = null
@@ -773,12 +830,27 @@ class BandTubeFeature(
         val small = stripApp(jpeg)
         if (small.contentEquals(lastJpeg)) return
         val fid = frameSeq.incrementAndGet().toString()
-        val msg = "V|$fid|" + Base64.encodeToString(small, Base64.NO_WRAP)
-        if (bandApps.send(PACKAGE, msg)) {
-            inFlight[fid] = System.currentTimeMillis()
-            lastJpeg = small
-            statBytes += msg.length
-            pipeFull = inFlight.size >= WINDOW
+        val b64 = Base64.encodeToString(small, Base64.NO_WRAP)
+        val packets = buildChunkedFrameMessages(fid, b64)
+        var totalChars = 0
+        for (i in packets.indices) {
+            val pkt = packets[i]
+            if (!bandApps.send(PACKAGE, pkt)) {
+                if (!loggedFirstFrameSend) {
+                    loggedFirstFrameSend = true
+                    appendLog("Frame #$fid send failed at pkt ${i + 1}/${packets.size}")
+                }
+                return
+            }
+            totalChars += pkt.length
+        }
+        inFlight[fid] = System.currentTimeMillis()
+        lastJpeg = small
+        statBytes += totalChars
+        pipeFull = inFlight.size >= WINDOW
+        if (!loggedFirstFrameSend) {
+            loggedFirstFrameSend = true
+            appendLog("Sent frame #$fid (${packets.size - 2} chunks, ${small.size} B)")
         }
     }
 
