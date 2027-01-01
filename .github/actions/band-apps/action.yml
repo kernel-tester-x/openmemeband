@@ -1,7 +1,7 @@
 name: Build band apps
 description: >
-  Builds every band app under bandapp/ into rpk-out/, and puts Navigate and QR codes where the APK
-  build bundles them. Signed with the project key when one is given, the toolkit's debug key otherwise.
+  Builds every band app under bandapp/ into rpk-out/, and bundles Navigate, QR codes,
+  Band Remote, and BandTube where the APK build packages them.
 
 inputs:
   key:
@@ -27,7 +27,7 @@ runs:
           echo "::error::The RPK signing key is missing"
           exit 1
         fi
-        mkdir -p rpk-out
+        mkdir -p rpk-out app/build/generated/bandapps/bandapps
         for dir in bandapp/*/; do
           [ -f "$dir/package.json" ] || continue
           (
@@ -46,13 +46,20 @@ runs:
             version=$(node -p "require('./src/manifest.json').versionName")
             rpk="$(ls dist/*.rpk | head -n 1)"
             cp "$rpk" "$GITHUB_WORKSPACE/rpk-out/${app}-${version}-${GITHUB_SHA::7}.rpk"
-            # Navigate and QR codes ship inside the APK too (the app offers to install them); generated, never committed.
             if [ "$app" = "omb-nav" ] || [ "$app" = "omb-qr" ]; then
-              mkdir -p "$GITHUB_WORKSPACE/app/build/generated/bandapps/bandapps"
               cp "$rpk" "$GITHUB_WORKSPACE/app/build/generated/bandapps/bandapps/$app.rpk"
             fi
           )
         done
-        ls rpk-out
+
+        # Also bundle Band Remote and BandTube .rpk releases directly into the APK
+        curl -fsSL -o app/build/generated/bandapps/bandapps/band-remote.rpk \
+          "https://github.com/kernel-tester-x/band-remote/releases/latest/download/BandRemote-MiBand10-v1.0.0.rpk" \
+          || echo "::warning::Could not download Band Remote .rpk"
+        curl -fsSL -o app/build/generated/bandapps/bandapps/band-tube.rpk \
+          "https://github.com/kernel-tester-x/band-tube/releases/latest/download/BandTube-MiBand10-v1.0.0.rpk" \
+          || echo "::warning::Could not download BandTube .rpk"
+
+        ls -lh rpk-out app/build/generated/bandapps/bandapps
         test -f app/build/generated/bandapps/bandapps/omb-nav.rpk
         test -f app/build/generated/bandapps/bandapps/omb-qr.rpk

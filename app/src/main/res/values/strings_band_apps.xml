@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Built-in Band Remote -->
+    <string name="br_title">Band Remote</string>
+    <string name="br_desc">Control swipes, taps, cursor &amp; volume from your band</string>
+    <string name="br_settings_sub">Phone remote control · Settings</string>
+    <string name="br_a11y_label">OpenMemeBand Remote Control</string>
+    <string name="br_a11y_desc">Lets Band Remote on your Mi Band perform swipes, taps, drags, and navigation gestures on your phone.</string>
+    <string name="br_hero">Control your phone, from your wrist</string>
+    <string name="br_status_connected">Connected</string>
+    <string name="br_status_ready">Ready</string>
+    <string name="br_status_no_a11y">Needs accessibility</string>
+    <string name="br_status_missing">Not installed</string>
+    <string name="br_body_connected">Band Remote is open and receiving commands.</string>
+    <string name="br_body_ready">Accessibility is on. Open Band Remote on your band to start controlling your phone.</string>
+    <string name="br_body_no_a11y">Enable OpenMemeBand Remote Control in Accessibility settings so swipes and taps work.</string>
+    <string name="br_body_missing">Band Remote isn’t on your band yet. Install it to control your phone from your wrist.</string>
+    <string name="br_body_missing_no_file">Band Remote isn’t on your band. Install the band-remote .rpk from Faces &amp; apps.</string>
+    <string name="br_open_on_band">Open on band</string>
+    <string name="br_a11y_row">Accessibility service</string>
+    <string name="br_a11y_on">Enabled · gestures ready</string>
+    <string name="br_a11y_off">Disabled · tap to enable</string>
+    <string name="br_overlay_row">Mouse cursor overlay</string>
+    <string name="br_overlay_on">Allowed · pointer can appear on screen</string>
+    <string name="br_overlay_off">Not allowed · needed only for mouse mode</string>
+    <string name="br_mouse_mode">Mouse pointer mode</string>
+    <string name="br_mouse_mode_sub">Show a floating cursor you can steer from the band</string>
+    <string name="br_true_drag">Hold-and-drag gestures</string>
+    <string name="br_true_drag_sub">Two-stage hold + drag instead of a single swipe</string>
+    <string name="br_activity_title">Live activity</string>
+    <string name="br_last_cmd">Last command: %1$s (%2$d total)</string>
+    <string name="br_controls_title">Controls on your band</string>
+    <string name="br_remove_q">Remove Band Remote from your band?</string>
+
+    <!-- Built-in BandTube -->
+    <string name="bt_title">BandTube</string>
+    <string name="bt_desc">Watch YouTube videos &amp; Shorts on your band</string>
+    <string name="bt_settings_sub">YouTube &amp; Shorts player · Settings</string>
+    <string name="bt_hero">YouTube &amp; Shorts, on your wrist</string>
+    <string name="bt_status_streaming">Streaming</string>
+    <string name="bt_status_connected">Connected</string>
+    <string name="bt_status_ready">Ready</string>
+    <string name="bt_status_missing">Not installed</string>
+    <string name="bt_body_streaming">Streaming frames to BandTube on your band.</string>
+    <string name="bt_body_connected">BandTube is open on your band and ready to load videos.</string>
+    <string name="bt_body_ready">Open BandTube on your band to browse Home, Shorts, and search YouTube.</string>
+    <string name="bt_body_missing">BandTube isn’t on your band yet. Install it to watch YouTube on your wrist.</string>
+    <string name="bt_body_missing_no_file">BandTube isn’t on your band. Install the band-tube .rpk from Faces &amp; apps.</string>
+    <string name="bt_open_on_band">Open on band</string>
+    <string name="bt_mute">Mute phone audio</string>
+    <string name="bt_mute_sub">Keep phone silent while streaming frames to the band</string>
+    <string name="bt_refresh_feed">Refresh Home feed</string>
+    <string name="bt_refresh_feed_sub">Fetch fresh YouTube videos and send to the band</string>
+    <string name="bt_stop_stream">Stop active stream</string>
+    <string name="bt_stop_stream_sub">Pause playback and stop sending frames</string>
+    <string name="bt_search_title">Send YouTube search to band</string>
+    <string name="bt_search_hint">Search videos or topic…</string>
+    <string name="bt_search_send">Send</string>
+    <string name="bt_logs_title">Live status &amp; logs</string>
+    <string name="bt_remove_q">Remove BandTube from your band?</string>
+</resources>

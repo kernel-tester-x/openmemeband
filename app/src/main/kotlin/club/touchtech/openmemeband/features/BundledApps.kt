@@ -11,8 +11,8 @@ import java.io.FileNotFoundException
 class BundledApp(val asset: String, val manifest: AppFile)
 
 /**
- * Band apps that come inside the APK. CI builds them first and copies the signed .rpk into the
- * app's assets (see .github/workflows/ci.yml); a local build without them simply has none.
+ * Band apps that come inside the APK. CI builds/fetches them first and copies the .rpk files into
+ * the app's assets; a local build without them simply has none.
  */
 object BundledApps {
     /** Navigate (bandapp/nav). */
@@ -21,13 +21,18 @@ object BundledApps {
     /** QR codes (bandapp/qr). */
     const val QR_ASSET = "bandapps/omb-qr.rpk"
 
+    /** Band Remote (com.marvis.bandremote). */
+    const val REMOTE_ASSET = "bandapps/band-remote.rpk"
+
+    /** BandTube (com.marvis.bandtube). */
+    const val TUBE_ASSET = "bandapps/band-tube.rpk"
+
     private val loaded = java.util.concurrent.ConcurrentHashMap<String, Result<BundledApp?>>()
 
-    /** The bundled Navigate, or null when this build has none. Reads the asset once; call off the main thread. */
     fun nav(context: Context): BundledApp? = get(context, NAV_ASSET)
-
-    /** The bundled QR codes app, or null when this build has none. Call off the main thread. */
     fun qr(context: Context): BundledApp? = get(context, QR_ASSET)
+    fun remote(context: Context): BundledApp? = get(context, REMOTE_ASSET)
+    fun tube(context: Context): BundledApp? = get(context, TUBE_ASSET)
 
     private fun get(context: Context, asset: String): BundledApp? =
         loaded.getOrPut(asset) { runCatching { load(context, asset) } }.getOrNull()

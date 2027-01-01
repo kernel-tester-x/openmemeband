@@ -12,8 +12,8 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
- * Talks to our own apps on the band (spec-watchfaces-apps.md §2.3) and, via [externalBridge],
- * bridges third-party companion apps (such as BandTube or Band Remote) to their band quickapps.
+ * Talks to our built-in apps on the band (Navigate, QR codes, Band Remote, BandTube) and, via
+ * [externalBridge], bridges any third-party companion apps to their band quickapps.
  * Each time an app starts, the band asks whether its phone side is there (20/6); we say yes
  * (20/7 status 1), which connects the app's `system.interconnect`. Then 20/8 carries our
  * messages and 20/9 theirs.
@@ -29,6 +29,9 @@ class BandAppLink(
 
         /** The app sent us something. Don't log its contents unless the app only sends diagnostics. */
         fun onMessage(payload: ByteArray)
+
+        /** Band Bluetooth link dropped. */
+        fun onDisconnected() {}
     }
 
     interface ExternalBridge {
@@ -68,6 +71,8 @@ class BandAppLink(
 
     fun isConnected(): Boolean = connection.isReady
 
+    private fun isFirstParty(pkg: String): Boolean = pkg.startsWith(OUR_PREFIX) || handlers.containsKey(pkg)
+
     /** 20/4: open the app on the band. It then asks for us (20/6), and the handler hears onConnected. */
     fun open(packageName: String): Boolean {
         val app = installed(packageName) ?: return false
@@ -96,6 +101,9 @@ class BandAppLink(
 
     fun onDisconnected() {
         announced = false
+        handlers.values.forEach { h ->
+            scope.launch { runCatching { h.onDisconnected() }.onFailure { LogBook.w("Band app handler disconnect failed", it) } }
+        }
         externalBridge?.let { b -> scope.launch { runCatching { b.onDisconnected() }.onFailure { LogBook.w("External bridge disconnect failed", it) } } }
     }
 
@@ -108,23 +116,23 @@ class BandAppLink(
         }
     }
 
-    /** First real app list after login: say we're here for our apps and bridged apps. */
+    /** First real app list after login: say we're here for our built-in and bridged apps. */
     private fun announce(list: List<BandApp>) {
         if (announced) return
         announced = true
         val bridge = externalBridge
-        list.filter { it.packageName.startsWith(OUR_PREFIX) || bridge?.shouldAnswer(it.packageName) == true }.forEach {
+        list.filter { isFirstParty(it.packageName) || bridge?.shouldAnswer(it.packageName) == true }.forEach {
             connection.send(QuickApps.phoneAppStatus(it.packageName, fingerprintOf(it), QuickApps.STATUS_CONNECTED), "band app phone status")
         }
     }
 
     /**
-     * 20/6: a band app started and asks if its phone side is there. Ours always are; external apps
-     * are answered when [externalBridge] claims them (bound companion or wakeable package).
+     * 20/6: a band app started and asks if its phone side is there. Built-in apps always are;
+     * external apps are answered when [externalBridge] claims them.
      */
     private fun onStatusRequest(event: Incoming.AppStatusRequest) {
         asks++
-        val ours = event.packageName.startsWith(OUR_PREFIX)
+        val ours = isFirstParty(event.packageName)
         val bridged = !ours && externalBridge?.shouldAnswer(event.packageName) == true
         LogBook.i("Band app asks for its phone side: ${label(event.packageName, bridged)}")
         if (!ours && !bridged) return
@@ -167,6 +175,7 @@ class BandAppLink(
 
     private fun label(pkg: String, bridged: Boolean = false): String = when {
         pkg.startsWith(OUR_PREFIX) -> pkg.removePrefix("$OUR_PREFIX.")
+        handlers.containsKey(pkg) -> "$pkg (built-in)"
         bridged -> "$pkg (bridged)"
         else -> "other app, not answered"
     }
