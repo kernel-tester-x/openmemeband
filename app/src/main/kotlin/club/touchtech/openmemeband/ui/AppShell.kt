@@ -65,6 +65,8 @@ import club.touchtech.openmemeband.ui.band.TasksScreen
 import club.touchtech.openmemeband.ui.band.WorldClocksScreen
 import club.touchtech.openmemeband.ui.bandsettings.BandLayoutScreen
 import club.touchtech.openmemeband.ui.bandsettings.DisplayLockScreen
+import club.touchtech.openmemeband.ui.bandsettings.BandRemoteScreen
+import club.touchtech.openmemeband.ui.bandsettings.BandTubeScreen
 import club.touchtech.openmemeband.ui.bandsettings.NavigationScreen
 import club.touchtech.openmemeband.ui.bandsettings.WeatherMusicScreen
 import club.touchtech.openmemeband.ui.components.OmbSnackbar
@@ -202,6 +204,8 @@ private fun RouteScreen(route: Route) {
         is Route.Store -> StoreScreen(route.path)
         Route.Navigation -> NavigationScreen()
         Route.QrCodes -> QrCodesScreen()
+        Route.BandRemote -> BandRemoteScreen()
+        Route.BandTube -> BandTubeScreen()
         Route.DisplayLock -> DisplayLockScreen()
         Route.BandLayout -> BandLayoutScreen()
         Route.WeatherMusic -> WeatherMusicScreen()

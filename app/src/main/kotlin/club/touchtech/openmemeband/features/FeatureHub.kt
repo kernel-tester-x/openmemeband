@@ -9,6 +9,8 @@ import androidx.core.content.ContextCompat
 import club.touchtech.openmemeband.data.BandManager
 import club.touchtech.openmemeband.data.LinkState
 import club.touchtech.openmemeband.diagnostics.LogBook
+import club.touchtech.openmemeband.features.remote.BandRemoteFeature
+import club.touchtech.openmemeband.features.tube.BandTubeFeature
 import club.touchtech.openmemeband.health.HealthHub
 import club.touchtech.openmemeband.lastSeen
 import club.touchtech.openmemeband.protocol.features.DeviceSettings
@@ -62,6 +64,8 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
     val bandApps = BandAppLink(connection, scope, files.apps)
     val navigation = MapsNavigation(context, bandApps, scope, current)
     val qrCodes = QrCodes(context, bandApps, scope)
+    val bandRemote = BandRemoteFeature(context, bandApps)
+    val bandTube = BandTubeFeature(context, bandApps)
     val health = HealthHub(context, connection, scope)
     val calendar = CalendarFeed(context, connection, scope, current)
     val contacts = BandContacts(context, connection, scope, current)
@@ -230,7 +234,7 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
             is Incoming.AlarmList, is Incoming.AlarmsChanged -> alarms.onBand(event)
             is Incoming.WorldClockList, is Incoming.WorldClocksChanged, is Incoming.TaskList, is Incoming.TasksChanged, is Incoming.TaskMarked ->
                 schedule.onBand(event)
-            is Incoming.EmergencyInfo, is Incoming.EmergencyChanged, is Incoming.SosHelp, Incoming.SosHelpEnded -> sos.onBand(event)
+            is Incoming.EmergencyInfo, is Incoming.EmergencyChanged, is Incoming.SosHelp, is Incoming.SosHelpEnded -> sos.onBand(event)
             is Incoming.CycleRecords -> cycle.onBand(event)
             is Incoming.Ignored -> Unit // read and left unanswered on purpose, see the specs
             is Incoming.VibrationList, is Incoming.VibrationPlayed -> Unit // only asked for by the 0.0.20-alpha1 probe
@@ -249,7 +253,7 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
     }
 
     private fun report(): List<String> =
-        notifications.report() + calls.report() + find.report() + weather.report() + music.report() + alarms.report() + schedule.report() + icons.report() + files.report() + bandApps.report() + navigation.report() + qrCodes.report() + bandSettings.report() + health.report() +
+        notifications.report() + calls.report() + find.report() + weather.report() + music.report() + alarms.report() + schedule.report() + icons.report() + files.report() + bandApps.report() + navigation.report() + qrCodes.report() + bandRemote.report() + bandTube.report() + bandSettings.report() + health.report() +
             calendar.report() + contacts.report() + sos.report() + cycle.report() + camera.report() + support.report() +
             listOf(
                 "Holiday calendar requests (unanswered on purpose): $holidayAsks",

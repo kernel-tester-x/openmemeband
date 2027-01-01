@@ -38,6 +38,8 @@ class FeaturesViewModel(application: Application) : AndroidViewModel(application
     val weatherError = hub.weather.lastError
     val bandApps = hub.files.apps
     val navigation = hub.navigation.status
+    val bandRemote = hub.bandRemote.status
+    val bandTube = hub.bandTube.status
     val quickReplies = hub.calls.quickReplies
     val bandSettings = hub.bandSettings.values
     val unsupportedSettings = hub.bandSettings.unsupported
@@ -137,6 +139,27 @@ class FeaturesViewModel(application: Application) : AndroidViewModel(application
         update { it.copy(profile = profile) }
         _toast.value = if (connection.isReady) "Profile and goals sent to the band." else "Saved; sent when the band connects."
     }
+
+    fun openBandRemote() {
+        if (!hub.bandRemote.openOnBand()) _toast.value = "Connect to the band first."
+    }
+
+    fun setRemoteMouseMode(on: Boolean) {
+        if (!hub.bandRemote.setMouseMode(on) && on) {
+            _toast.value = "Enable Accessibility & overlay permission for mouse mode."
+        }
+    }
+
+    fun setRemoteTrueDrag(on: Boolean) = hub.bandRemote.setTrueDrag(on)
+
+    fun openBandTube() {
+        if (!hub.bandTube.openOnBand()) _toast.value = "Connect to the band first."
+    }
+
+    fun toggleBandTubeMute() = hub.bandTube.toggleMute()
+    fun refreshBandTubeFeed() = hub.bandTube.refreshFeed()
+    fun searchBandTube(query: String) = hub.bandTube.searchAndSend(query)
+    fun stopBandTubeStream() = hub.bandTube.stopStream()
 
     fun toastShown() {
         _toast.value = null
