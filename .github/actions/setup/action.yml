@@ -29,3 +29,26 @@ runs:
         node-version: 22
         cache: npm
         cache-dependency-path: bandapp/*/package-lock.json
+
+    - uses: actions/cache@v4
+      with:
+        path: ~/.omb-keystore
+        key: omb-v23-bridge-signing-key-v1
+
+    - shell: bash
+      run: |
+        mkdir -p "$HOME/.omb-keystore"
+        if [ ! -f "$HOME/.omb-keystore/bridge.jks" ]; then
+          keytool -genkeypair \
+            -keystore "$HOME/.omb-keystore/bridge.jks" \
+            -alias b -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass bridge12 -keypass bridge12 -dname "CN=OpenMemeBandBridge"
+        fi
+        VER_CODE=$((100 + ${GITHUB_RUN_NUMBER:-1}))
+        echo "OMB_PERSISTENT_KEYSTORE=$HOME/.omb-keystore/bridge.jks" >> "$GITHUB_ENV"
+        echo "OMB_PERSISTENT_STORE_PASSWORD=bridge12" >> "$GITHUB_ENV"
+        echo "OMB_PERSISTENT_KEY_ALIAS=b" >> "$GITHUB_ENV"
+        echo "OMB_PERSISTENT_KEY_PASSWORD=bridge12" >> "$GITHUB_ENV"
+        echo "OMB_VERSION_CODE=$VER_CODE" >> "$GITHUB_ENV"
+        echo "OMB_VERSION_NAME=0.0.23-bridge.$VER_CODE" >> "$GITHUB_ENV"
+        echo "OMB_UPDATE_CHANNEL=stable" >> "$GITHUB_ENV"

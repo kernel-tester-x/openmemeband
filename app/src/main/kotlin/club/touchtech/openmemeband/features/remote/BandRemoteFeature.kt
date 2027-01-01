@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONObject
 
 data class BandRemoteStatus(
     val bandConnected: Boolean = false,
@@ -110,10 +111,31 @@ class BandRemoteFeature(
 
     override fun onMessage(payload: ByteArray) {
         _status.update { if (it.bandConnected) it else it.copy(bandConnected = true) }
-        val frames = BandRemoteProtocol.decodeBatch(payload.decodeToString())
+        val raw = payload.decodeToString()
+        val unwrapped = unwrapPayload(raw)
+        val frames = BandRemoteProtocol.decodeBatch(unwrapped)
+        if (frames.isEmpty()) {
+            LogBook.w("Band Remote ignored unparsed payload (${payload.size}B): ${raw.take(80)}")
+            return
+        }
         for (frame in frames) {
             handleFrame(frame)
         }
+    }
+
+    /**
+     * Vela's `band-remote` quickapp wraps frames in `{"frame":"BR1|CMD|SEQ|ARG\n"}` when calling
+     * `conn.send({ data: { frame } })`. Support both wrapped JSON and raw `BR1|...` lines.
+     */
+    private fun unwrapPayload(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) return raw
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return raw
+        for (key in arrayOf("frame", "data", "message", "msg", "payload")) {
+            val v = obj.optString(key, "")
+            if (v.isNotEmpty()) return v
+        }
+        return raw
     }
 
     private fun handleFrame(frame: BandRemoteProtocol.Frame) {

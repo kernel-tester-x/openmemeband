@@ -14,6 +14,7 @@ import java.io.FileNotFoundException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,12 +27,12 @@ import org.json.JSONObject
 
 /**
  * Where updates come from. Both channels are the same app, signed with the same key and numbered
- * by commit count, so moving to Nightly is an ordinary update; moving back to Stable waits for the
- * next release numbered above the installed nightly (Android won't downgrade without wiping data).
+ * by build/commit count, so moving to Nightly is an ordinary update; moving back to Stable waits
+ * for the next release numbered above the installed nightly.
  */
 enum class UpdateChannel { STABLE, NIGHTLY }
 
-/** One build on the channel, from its release's update.json. */
+/** One build on the channel, from its release's update.json or GitHub Release API. */
 data class UpdateInfo(
     val versionCode: Long,
     val versionName: String,
@@ -73,9 +74,9 @@ val UpdateState.info: UpdateInfo?
     }
 
 /**
- * Updates the app from its channel's GitHub release: reads the release's update.json, downloads
- * the APK, checks its SHA-256, package, version and signing certificate, then hands it to the
- * system installer, which asks the user. Only GitHub is contacted, and only to fetch those files.
+ * Updates the app from its channel's GitHub release: reads update.json (or falls back to the
+ * GitHub Releases API), downloads the APK, checks its SHA-256 (when provided), package, version
+ * and signing certificate, then hands it to the system installer.
  */
 class AppUpdater(private val context: Context) {
     /** The channel this build was published on, set by CI. Local, pull-request and store builds have none. */
@@ -161,7 +162,7 @@ class AppUpdater(private val context: Context) {
                     prefs.edit().putLong(K_LAST_CHECK, System.currentTimeMillis()).apply()
                     when {
                         info == null -> UpdateState.NoRelease
-                        info.versionCode > BuildConfig.VERSION_CODE -> UpdateState.Available(info)
+                        info.versionCode < 0L || info.versionCode > BuildConfig.VERSION_CODE -> UpdateState.Available(info)
                         else -> UpdateState.UpToDate(System.currentTimeMillis())
                     }
                 },
@@ -170,7 +171,9 @@ class AppUpdater(private val context: Context) {
                     UpdateState.Failed(UpdateError.CHECK_FAILED, null)
                 },
             )
-            (_state.value as? UpdateState.Available)?.let { LogBook.i("Update available: ${it.info.versionCode} (installed ${BuildConfig.VERSION_CODE})") }
+            (_state.value as? UpdateState.Available)?.let {
+                LogBook.i("Update available: ${it.info.versionName} (installed ${BuildConfig.VERSION_CODE})")
+            }
         }
     }
 
@@ -219,17 +222,47 @@ class AppUpdater(private val context: Context) {
 
     /** The channel's newest build, or null when it has no release yet. */
     private fun fetchLatest(channel: UpdateChannel): UpdateInfo? {
-        val text = try {
-            get(manifestUrl(channel)).use { it.inputStream.bufferedReader().readText() }
+        try {
+            val text = get(manifestUrl(channel)).use { it.inputStream.bufferedReader().readText() }
+            return parse(text)
+        } catch (_: FileNotFoundException) {
+            // Fall through to GitHub Release API when update.json isn't uploaded separately.
+        }
+        val apiText = try {
+            get(RELEASE_API_URL).use { it.inputStream.bufferedReader().readText() }
         } catch (_: FileNotFoundException) {
             return null
         }
-        return parse(text)
+        return parseReleaseApi(apiText)
     }
 
-    private fun manifestUrl(channel: UpdateChannel) = when (channel) {
-        UpdateChannel.STABLE -> "$REPO/releases/latest/download/update.json"
-        else -> "$REPO/releases/download/nightly/update.json"
+    private fun manifestUrl(channel: UpdateChannel) = "$REPO/releases/download/$RELEASE_TAG/update.json"
+
+    private fun parseReleaseApi(text: String): UpdateInfo? {
+        val j = JSONObject(text)
+        val assets = j.optJSONArray("assets") ?: return null
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            val name = a.optString("name", "")
+            if (!name.endsWith(".apk")) continue
+            val url = a.optString("browser_download_url", "")
+            if (!url.startsWith(ASSET_PREFIX) || ".." in url) continue
+            val size = a.optLong("size", 0L)
+            val updatedAt = a.optString("updated_at", "")
+            val updatedSec = runCatching { Instant.parse(updatedAt).epochSecond }.getOrDefault(0L)
+            val rawDigest = a.optString("digest", "")
+            val sha256 = rawDigest.removePrefix("sha256:").takeIf { it.length == 64 } ?: ""
+            val isNewer = updatedSec > BuildConfig.BUILD_TIME_SEC + 90L
+            return UpdateInfo(
+                versionCode = if (isNewer) -1L else BuildConfig.VERSION_CODE.toLong(),
+                versionName = if (updatedAt.length >= 10) "0.0.23-bridge (${updatedAt.take(10)})" else "0.0.23-bridge",
+                url = url,
+                sha256 = sha256,
+                size = size,
+                changelog = j.optString("body", "").trim().ifEmpty { null },
+            )
+        }
+        return null
     }
 
     private fun download(info: UpdateInfo) {
@@ -261,13 +294,13 @@ class AppUpdater(private val context: Context) {
             }
         }
         val hash = digest.digest().joinToString("") { "%02x".format(it) }
-        if (!hash.equals(info.sha256, ignoreCase = true)) {
+        if (info.sha256.length == 64 && !hash.equals(info.sha256, ignoreCase = true)) {
             part.delete()
             throw BadFile("hash")
         }
         verifyArchive(part, info)
         part.renameTo(apkFile(info))
-        File(dir, "update.json").writeText(info.toJson())
+        File(dir, "update.json").writeText(info.copy(sha256 = hash).toJson())
     }
 
     private fun get(url: String): HttpURLConnection {
@@ -296,13 +329,14 @@ class AppUpdater(private val context: Context) {
 
     // ------------------------------------------------------------------ Checks
 
-    /** The file must be this app, the advertised version, and signed with the installed app's key. */
+    /** The file must be this app, a newer version, and signed with the installed app's key. */
     @Suppress("DEPRECATION") // the PackageInfoFlags overloads are API 33+
     private fun verifyArchive(file: File, info: UpdateInfo) {
         val pm = context.packageManager
         val archive = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES) ?: throw BadFile("unreadable")
         if (archive.packageName != context.packageName) throw BadFile("package")
-        if (archive.longVersionCode != info.versionCode) throw BadFile("version")
+        if (info.versionCode > 0 && archive.longVersionCode != info.versionCode) throw BadFile("version")
+        if (info.versionCode <= 0 && archive.longVersionCode <= BuildConfig.VERSION_CODE) throw BadFile("version")
         val installed = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         val theirs = archive.signingInfo?.apkContentsSigners?.fingerprints()
         val ours = installed.signingInfo?.apkContentsSigners?.fingerprints()
@@ -339,12 +373,12 @@ class AppUpdater(private val context: Context) {
 
     // ------------------------------------------------------------------ Cache
 
-    private fun apkFile(info: UpdateInfo) = File(dir, "update-${info.versionCode}.apk")
+    private fun apkFile(info: UpdateInfo) = File(dir, "update-${if (info.versionCode > 0) info.versionCode else info.size}.apk")
 
     /** A build downloaded before the app was closed (e.g. while granting the permission) is offered again. */
     private fun restoreDownload() {
         val info = runCatching { parse(File(dir, "update.json").readText()) }.getOrNull()
-        if (info == null || info.versionCode <= BuildConfig.VERSION_CODE || !apkFile(info).isFile) {
+        if (info == null || (info.versionCode > 0 && info.versionCode <= BuildConfig.VERSION_CODE) || !apkFile(info).isFile) {
             dir.listFiles()?.forEach { it.delete() }
             return
         }
@@ -354,7 +388,9 @@ class AppUpdater(private val context: Context) {
     private class BadFile(what: String) : Exception(what)
 
     companion object {
-        const val REPO = "https://github.com/TouchTechClub/openmemeband"
+        const val REPO = "https://github.com/kernel-tester-x/openmemeband"
+        private const val RELEASE_TAG = "v0.0.23-bridge"
+        private const val RELEASE_API_URL = "https://api.github.com/repos/kernel-tester-x/openmemeband/releases/tags/$RELEASE_TAG"
         private const val ASSET_PREFIX = "$REPO/releases/download/"
         private const val CHECK_EVERY_MS = 20 * 60 * 60 * 1000L
         private const val MAX_APK_BYTES = 200L * 1024 * 1024

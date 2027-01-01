@@ -268,12 +268,14 @@ class BandTubeFeature(
             "FS", "FULLSCREEN" -> {
                 fullscreen = arg == "1"
                 updatePlayerMode()
-                lastJpeg = null
+                resetFramePipeline()
+                player?.requestImmediateFrame()
             }
             "ROTATE_FS" -> {
                 val p = ensurePlayer()
                 p.fsRotate270 = !p.fsRotate270
-                lastJpeg = null
+                resetFramePipeline()
+                p.requestImmediateFrame()
                 appendLog("Fullscreen rotation: ${if (p.fsRotate270) "270°" else "90°"}")
             }
             "PLAY_PAUSE" -> ensurePlayer().togglePlayPause()

@@ -2,12 +2,18 @@ package club.touchtech.openmemeband.features.tube
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
-import android.graphics.PixelFormat
-import android.media.ImageReader
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.view.Surface
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -16,25 +22,70 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 
+/**
+ * Headless ExoPlayer + offscreen OpenGL ES 2.0 (EGL14 PBuffer + SurfaceTexture OES) frame grabber.
+ *
+ * Uses GPU hardware YUV->RGBA conversion via `samplerExternalOES` instead of `ImageReader(RGBA_8888)`,
+ * avoiding Qualcomm/MediaCodec YUV-buffer segfaults and garbled frames while cropping and rotating
+ * directly into the exact Mi Band 10 frame size (`212x120` portrait, `212x376` shorts/fullscreen).
+ */
 class HeadlessPlayer(
     context: Context,
     private val canSendFrame: () -> Boolean,
     private val onJpegFrame: (ByteArray) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
 ) {
     enum class FrameMode { PORTRAIT, SHORTS, FULLSCREEN }
 
     private val appCtx = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val readerThread = HandlerThread("BandTubeFrames").apply { start() }
-    private val readerHandler = Handler(readerThread.looper)
+    private val glThread = HandlerThread("BandTubeGL").apply { start() }
+    private val glHandler = Handler(glThread.looper)
 
     private var player: ExoPlayer? = null
-    private var imageReader: ImageReader? = null
+
+    // GL state (accessed strictly on glThread)
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglConfig: EGLConfig? = null
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var surfaceW = 0
+    private var surfaceH = 0
+    private var glProgram = 0
+    private var oesTexId = 0
+    private var posLoc = -1
+    private var texLoc = -1
+    private var stMatrixLoc = -1
+    private var surfaceTexture: SurfaceTexture? = null
+    private var videoSurface: Surface? = null
+    private var pixelBuf: ByteBuffer? = null
+    private var readBitmap: Bitmap? = null
+    private val stMatrix = FloatArray(16)
+    private var hasFrame = false
+
+    private val vertexBuf: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(floatArrayOf(
+                -1f, -1f,
+                1f, -1f,
+                -1f, 1f,
+                1f, 1f,
+            ))
+            position(0)
+        }
+
+    private val texCoordBuf: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
 
     @Volatile var mode: FrameMode = FrameMode.PORTRAIT
     @Volatile var fsRotate270: Boolean = false
@@ -47,6 +98,9 @@ class HeadlessPlayer(
     private val dataSourceFactory = DefaultHttpDataSource.Factory()
         .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")
         .setAllowCrossProtocolRedirects(true)
+
+    private val mediaSourceFactory = DefaultMediaSourceFactory(appCtx)
+        .setDataSourceFactory(dataSourceFactory)
 
     fun init() {
         main.post {
@@ -75,86 +129,206 @@ class HeadlessPlayer(
                 })
             }
             player = exo
-            recreateReader(384, 384)
+            glHandler.post { initGlAndAttach() }
         }
     }
 
-    private fun recreateReader(w: Int, h: Int) {
-        imageReader?.close()
-        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        reader.setOnImageAvailableListener({ r ->
-            val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            try {
-                if (!streaming || !canSendFrame()) return@setOnImageAvailableListener
-                val now = System.currentTimeMillis()
-                if (now - lastCaptureMs < 110L) return@setOnImageAvailableListener
-                lastCaptureMs = now
+    /** Re-renders the most recent decoded frame immediately (e.g. after toggling Fullscreen). */
+    fun requestImmediateFrame() {
+        lastCaptureMs = 0L
+        glHandler.post {
+            if (!hasFrame || !streaming || !canSendFrame()) return@post
+            runCatching { renderAndEmitCurrentFrame() }.onFailure { onLog("Frame render err: ${it.message}") }
+        }
+    }
 
-                val plane = img.planes[0]
-                val buf = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * img.width
-                val fullW = img.width + rowPadding / pixelStride
-                val raw = Bitmap.createBitmap(fullW, img.height, Bitmap.Config.ARGB_8888)
-                raw.copyPixelsFromBuffer(buf)
-                val src = if (fullW != img.width) {
-                    Bitmap.createBitmap(raw, 0, 0, img.width, img.height).also { raw.recycle() }
-                } else {
-                    raw
-                }
-
-                val jpeg = encodeForBand(src)
-                src.recycle()
-                if (jpeg != null) {
-                    onJpegFrame(jpeg)
-                }
-            } catch (e: Exception) {
-                onLog("Frame encode err: ${e.message}")
-            } finally {
-                img.close()
+    private fun initGlAndAttach() {
+        try {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            val version = IntArray(2)
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                onLog("EGL init failed")
+                return
             }
-        }, readerHandler)
-        imageReader = reader
-        player?.setVideoSurface(reader.surface)
+
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
+                onLog("EGL chooseConfig failed")
+                return
+            }
+            eglConfig = configs[0]
+
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            if (eglContext == EGL14.EGL_NO_CONTEXT) {
+                onLog("EGL createContext failed")
+                return
+            }
+
+            ensurePbufferSize(212, 120)
+
+            glProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            posLoc = GLES20.glGetAttribLocation(glProgram, "aPos")
+            texLoc = GLES20.glGetAttribLocation(glProgram, "aTex")
+            stMatrixLoc = GLES20.glGetUniformLocation(glProgram, "uStMatrix")
+
+            val tex = IntArray(1)
+            GLES20.glGenTextures(1, tex, 0)
+            oesTexId = tex[0]
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+            val st = SurfaceTexture(oesTexId)
+            st.setDefaultBufferSize(384, 216)
+            st.setOnFrameAvailableListener({ texture ->
+                try {
+                    texture.updateTexImage()
+                    texture.getTransformMatrix(stMatrix)
+                    hasFrame = true
+                    if (!streaming || !canSendFrame()) return@setOnFrameAvailableListener
+                    val now = System.currentTimeMillis()
+                    if (now - lastCaptureMs < 110L) return@setOnFrameAvailableListener
+                    lastCaptureMs = now
+                    renderAndEmitCurrentFrame()
+                } catch (e: Exception) {
+                    onLog("Frame grab err: ${e.message}")
+                }
+            }, glHandler)
+
+            val surf = Surface(st)
+            surfaceTexture = st
+            videoSurface = surf
+            main.post { player?.setVideoSurface(surf) }
+        } catch (e: Exception) {
+            onLog("GL setup err: ${e.message}")
+        }
     }
 
-    private fun encodeForBand(src: Bitmap): ByteArray? {
-        val (targetW, targetH, rotate) = when (mode) {
-            FrameMode.PORTRAIT -> Triple(212, 120, false)
-            FrameMode.SHORTS -> Triple(212, 376, false)
-            FrameMode.FULLSCREEN -> Triple(376, 212, true)
+    private fun ensurePbufferSize(w: Int, h: Int) {
+        if (eglSurface != EGL14.EGL_NO_SURFACE && surfaceW == w && surfaceH == h) return
+        if (eglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(eglDisplay, eglSurface)
         }
+        val pbAttribs = intArrayOf(
+            EGL14.EGL_WIDTH, w,
+            EGL14.EGL_HEIGHT, h,
+            EGL14.EGL_NONE,
+        )
+        eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        surfaceW = w
+        surfaceH = h
+        pixelBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        readBitmap?.recycle()
+        readBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    }
 
-        val scale = maxOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height)
-        val cropW = (targetW / scale).toInt().coerceIn(1, src.width)
-        val cropH = (targetH / scale).toInt().coerceIn(1, src.height)
-        val cropX = ((src.width - cropW) / 2).coerceAtLeast(0)
-        val cropY = ((src.height - cropH) / 2).coerceAtLeast(0)
-
-        val cropped = Bitmap.createBitmap(src, cropX, cropY, cropW, cropH)
-        var outBmp = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
-        if (cropped !== src && cropped !== outBmp) cropped.recycle()
-
-        if (rotate) {
-            val deg = if (fsRotate270) 270f else 90f
-            val m = Matrix().apply { postRotate(deg) }
-            val rotated = Bitmap.createBitmap(outBmp, 0, 0, outBmp.width, outBmp.height, m, true)
-            outBmp.recycle()
-            outBmp = rotated
+    private fun renderAndEmitCurrentFrame() {
+        val curMode = mode
+        val (outW, outH) = when (curMode) {
+            FrameMode.PORTRAIT -> 212 to 120
+            FrameMode.SHORTS -> 212 to 376
+            FrameMode.FULLSCREEN -> 212 to 376
         }
+        ensurePbufferSize(outW, outH)
 
-        val qualities = if (mode == FrameMode.PORTRAIT) intArrayOf(34, 28, 22, 16) else intArrayOf(26, 20, 15, 11)
-        var result: ByteArray? = null
+        // Compute center-crop UV window against the video's natural aspect ratio.
+        val logicalW = if (curMode == FrameMode.FULLSCREEN) outH.toFloat() else outW.toFloat()
+        val logicalH = if (curMode == FrameMode.FULLSCREEN) outW.toFloat() else outH.toFloat()
+        val vidAspect = videoW.coerceAtLeast(1).toFloat() / videoH.coerceAtLeast(1).toFloat()
+        val tgtAspect = logicalW / logicalH
+
+        val halfU: Float
+        val halfV: Float
+        if (vidAspect > tgtAspect) {
+            halfU = 0.5f * (tgtAspect / vidAspect)
+            halfV = 0.5f
+        } else {
+            halfU = 0.5f
+            halfV = 0.5f * (vidAspect / tgtAspect)
+        }
+        val u0 = 0.5f - halfU
+        val u1 = 0.5f + halfU
+        val v0 = 0.5f - halfV
+        val v1 = 0.5f + halfV
+
+        // Quad vertices: BL (-1,-1), BR (1,-1), TL (-1,1), TR (1,1).
+        // Because glReadPixels reads bottom-up into a top-down Bitmap, ndcY = -1 becomes Bitmap top (y=0).
+        val coords = when {
+            curMode != FrameMode.FULLSCREEN -> floatArrayOf(
+                u0, v1,  // BL -> top-left of video
+                u1, v1,  // BR -> top-right of video
+                u0, v0,  // TL -> bottom-left of video
+                u1, v0,  // TR -> bottom-right of video
+            )
+            !fsRotate270 -> floatArrayOf(
+                // 90° clockwise rotation onto 212x376 portrait screen
+                u0, v0,  // BL (Bitmap top-left)     <- video bottom-left
+                u0, v1,  // BR (Bitmap top-right)    <- video top-left
+                u1, v0,  // TL (Bitmap bottom-left)  <- video bottom-right
+                u1, v1,  // TR (Bitmap bottom-right) <- video top-right
+            )
+            else -> floatArrayOf(
+                // 270° clockwise (90° CCW) rotation
+                u1, v1,  // BL (Bitmap top-left)     <- video top-right
+                u1, v0,  // BR (Bitmap top-right)    <- video bottom-right
+                u0, v1,  // TL (Bitmap bottom-left)  <- video top-left
+                u0, v0,  // TR (Bitmap bottom-right) <- video bottom-left
+            )
+        }
+        texCoordBuf.clear()
+        texCoordBuf.put(coords)
+        texCoordBuf.position(0)
+
+        GLES20.glViewport(0, 0, outW, outH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(glProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES20.glUniformMatrix4fv(stMatrixLoc, 1, false, stMatrix, 0)
+
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuf)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuf)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        val buf = pixelBuf ?: return
+        val bmp = readBitmap ?: return
+        buf.clear()
+        GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+        buf.rewind()
+        bmp.copyPixelsFromBuffer(buf)
+
+        val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(34, 28, 22, 16) else intArrayOf(26, 20, 15, 11)
+        var jpeg: ByteArray? = null
         for (q in qualities) {
             val baos = ByteArrayOutputStream(6144)
-            outBmp.compress(Bitmap.CompressFormat.JPEG, q, baos)
+            bmp.compress(Bitmap.CompressFormat.JPEG, q, baos)
             val bytes = baos.toByteArray()
-            result = bytes
+            jpeg = bytes
             if (bytes.size <= 8200) break
         }
-        outBmp.recycle()
-        return result
+        if (jpeg != null) {
+            onJpegFrame(jpeg)
+        }
     }
 
     fun playStream(videoUrl: String, audioUrl: String?, loop: Boolean) {
@@ -162,14 +336,11 @@ class HeadlessPlayer(
             val exo = player ?: return@post
             exo.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             if (audioUrl.isNullOrBlank()) {
-                val src = ProgressiveMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(MediaItem.fromUri(videoUrl))
+                val src = mediaSourceFactory.createMediaSource(MediaItem.fromUri(videoUrl))
                 exo.setMediaSource(src)
             } else {
-                val vSrc = ProgressiveMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(MediaItem.fromUri(videoUrl))
-                val aSrc = ProgressiveMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(MediaItem.fromUri(audioUrl))
+                val vSrc = mediaSourceFactory.createMediaSource(MediaItem.fromUri(videoUrl))
+                val aSrc = mediaSourceFactory.createMediaSource(MediaItem.fromUri(audioUrl))
                 exo.setMediaSource(MergingMediaSource(vSrc, aSrc))
             }
             exo.volume = if (muted) 0f else 1f
@@ -229,11 +400,77 @@ class HeadlessPlayer(
     fun release() {
         streaming = false
         main.post {
+            player?.setVideoSurface(null)
             player?.release()
             player = null
-            imageReader?.close()
-            imageReader = null
         }
-        readerThread.quitSafely()
+        glHandler.post {
+            videoSurface?.release()
+            videoSurface = null
+            surfaceTexture?.release()
+            surfaceTexture = null
+            readBitmap?.recycle()
+            readBitmap = null
+            if (glProgram != 0) {
+                GLES20.glDeleteProgram(glProgram)
+                glProgram = 0
+            }
+            if (oesTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
+                oesTexId = 0
+            }
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                EGL14.eglTerminate(eglDisplay)
+            }
+            eglSurface = EGL14.EGL_NO_SURFACE
+            eglContext = EGL14.EGL_NO_CONTEXT
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            glThread.quitSafely()
+        }
+    }
+
+    private fun buildProgram(vsSrc: String, fsSrc: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+        val prog = GLES20.glCreateProgram()
+        GLES20.glAttachShader(prog, vs)
+        GLES20.glAttachShader(prog, fs)
+        GLES20.glLinkProgram(prog)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        return prog
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec2 aPos;
+            attribute vec2 aTex;
+            uniform mat4 uStMatrix;
+            varying vec2 vTex;
+            void main() {
+                gl_Position = vec4(aPos, 0.0, 1.0);
+                vTex = (uStMatrix * vec4(aTex, 0.0, 1.0)).xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTex;
+            uniform samplerExternalOES uTex;
+            void main() {
+                gl_FragColor = texture2D(uTex, vTex);
+            }
+        """
     }
 }

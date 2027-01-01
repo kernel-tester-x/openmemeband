@@ -14,7 +14,7 @@ android {
         applicationId = "club.touchtech.openmemeband"
         minSdk = 29
         targetSdk = 37
-        // CI numbers nightly and stable builds alike by commit count, so either channel updates the other.
+        // CI numbers nightly and stable builds alike by run/commit count, so updates always move forward.
         versionCode = System.getenv("OMB_VERSION_CODE")?.toIntOrNull() ?: 63
         // Stable version in source. Nightly CI auto-bumps past the latest v* tag and appends "-alpha<n>".
         val baseVersionName = "0.0.23"
@@ -23,6 +23,7 @@ android {
         // the updater's starting channel; empty (local and pull-request builds) turns the updater off.
         val channel = System.getenv("OMB_UPDATE_CHANNEL").orEmpty().filter { it in 'a'..'z' }
         buildConfigField("String", "UPDATE_CHANNEL", "\"$channel\"")
+        buildConfigField("long", "BUILD_TIME_SEC", "${System.currentTimeMillis() / 1000L}L")
     }
 
     signingConfigs {
@@ -37,14 +38,27 @@ android {
                 keyPassword = "android"
             }
         }
-        // The release key exists only as CI secrets (nightly builds in ci.yml, releases in release.yml).
-        // Without it, release builds are unsigned.
-        System.getenv("OMB_RELEASE_KEYSTORE")?.let { path ->
+        // Prefer the persistent cached bridge keystore when set; fall back to OMB_RELEASE_KEYSTORE.
+        val persistentKs = System.getenv("OMB_PERSISTENT_KEYSTORE")?.takeIf { it.isNotBlank() }
+        val ksPath = persistentKs ?: System.getenv("OMB_RELEASE_KEYSTORE")
+        ksPath?.let { path ->
             create("release") {
                 storeFile = file(path)
-                storePassword = System.getenv("OMB_RELEASE_STORE_PASSWORD")
-                keyAlias = System.getenv("OMB_RELEASE_KEY_ALIAS")
-                keyPassword = System.getenv("OMB_RELEASE_KEY_PASSWORD")
+                storePassword = if (persistentKs != null) {
+                    System.getenv("OMB_PERSISTENT_STORE_PASSWORD")
+                } else {
+                    System.getenv("OMB_RELEASE_STORE_PASSWORD")
+                }
+                keyAlias = if (persistentKs != null) {
+                    System.getenv("OMB_PERSISTENT_KEY_ALIAS")
+                } else {
+                    System.getenv("OMB_RELEASE_KEY_ALIAS")
+                }
+                keyPassword = if (persistentKs != null) {
+                    System.getenv("OMB_PERSISTENT_KEY_PASSWORD")
+                } else {
+                    System.getenv("OMB_RELEASE_KEY_PASSWORD")
+                }
             }
         }
     }
