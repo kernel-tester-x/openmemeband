@@ -41,6 +41,7 @@ class HeadlessPlayer(
     private val canSendFrame: () -> Boolean,
     private val onJpegFrame: (ByteArray) -> Unit,
     private val onLog: (String) -> Unit,
+    private val onAllCandidatesFailed: (() -> Unit)? = null,
 ) {
     enum class FrameMode { PORTRAIT, SHORTS, FULLSCREEN }
 
@@ -57,6 +58,9 @@ class HeadlessPlayer(
     private var activeLoop: Boolean = false
     private var streamGeneration: Int = 0
     private var firstFrameWatchdog: Runnable? = null
+    private var activeUsesAudio: Boolean = false
+    @Volatile private var reachedReady: Boolean = false
+    @Volatile private var emittedFrames: Int = 0
 
     // GL state (accessed strictly on glThread)
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -147,6 +151,9 @@ class HeadlessPlayer(
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY) {
+                            reachedReady = true
+                        }
                         val name = when (playbackState) {
                             Player.STATE_IDLE -> "IDLE"
                             Player.STATE_BUFFERING -> "BUFFERING"
@@ -365,6 +372,7 @@ class HeadlessPlayer(
             if (bytes.size <= maxBytes) break
         }
         if (jpeg != null) {
+            emittedFrames++
             if (!loggedFirstFrame) {
                 loggedFirstFrame = true
                 onLog("First frame ${outW}x${outH} (${jpeg.size} B)")
@@ -377,6 +385,9 @@ class HeadlessPlayer(
     fun stopAndClear() {
         hasFrame = false
         loggedFirstFrame = false
+        reachedReady = false
+        emittedFrames = 0
+        activeUsesAudio = false
         lastCaptureMs = 0L
         main.post {
             streamGeneration++
@@ -392,6 +403,8 @@ class HeadlessPlayer(
         if (candidates.isEmpty()) return
         hasFrame = false
         loggedFirstFrame = false
+        reachedReady = false
+        emittedFrames = 0
         lastCaptureMs = 0L
         main.post {
             streamGeneration++
@@ -407,25 +420,33 @@ class HeadlessPlayer(
         playCandidates(listOf(StreamCandidate(videoUrl, audioUrl, "primary")), loop)
     }
 
-    private fun startCandidate(idx: Int, gen: Int) {
+    private fun startCandidate(idx: Int, gen: Int, seekPosMs: Long = 0L) {
         val exo = player ?: return
         val cand = activeCandidates.getOrNull(idx) ?: return
         hasFrame = false
         loggedFirstFrame = false
+        reachedReady = false
+        emittedFrames = 0
         lastCaptureMs = 0L
-        onLog("Stream [${idx + 1}/${activeCandidates.size}]: ${cand.label}")
+        val useAudio = !muted && !cand.audioUrl.isNullOrBlank()
+        activeUsesAudio = useAudio
+        val modeNote = if (!useAudio && !cand.audioUrl.isNullOrBlank()) " (video-direct)" else ""
+        onLog("Stream [${idx + 1}/${activeCandidates.size}]: ${cand.label}$modeNote")
         exo.repeatMode = if (activeLoop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         val vFactory = mediaSourceFactoryFor(cand.videoUrl)
-        if (cand.audioUrl.isNullOrBlank()) {
+        if (!useAudio) {
             val src = vFactory.createMediaSource(MediaItem.fromUri(cand.videoUrl))
             exo.setMediaSource(src)
         } else {
             val vSrc = vFactory.createMediaSource(MediaItem.fromUri(cand.videoUrl))
-            val aSrc = mediaSourceFactoryFor(cand.audioUrl).createMediaSource(MediaItem.fromUri(cand.audioUrl))
+            val aSrc = mediaSourceFactoryFor(cand.audioUrl!!).createMediaSource(MediaItem.fromUri(cand.audioUrl))
             exo.setMediaSource(MergingMediaSource(vSrc, aSrc))
         }
         exo.volume = if (muted) 0f else 1f
         exo.prepare()
+        if (seekPosMs > 0L) {
+            exo.seekTo(seekPosMs)
+        }
         exo.playWhenReady = true
         exo.play()
         scheduleWatchdog(idx, gen)
@@ -434,11 +455,17 @@ class HeadlessPlayer(
     private fun scheduleWatchdog(idx: Int, gen: Int) {
         cancelWatchdog()
         val r = Runnable {
-            if (gen != streamGeneration || hasFrame || !streaming) return@Runnable
-            tryNextCandidate("no frame after 5s")
+            if (gen != streamGeneration || !streaming) return@Runnable
+            val exo = player
+            val stuckBuffering = exo != null && exo.playbackState != Player.STATE_READY && emittedFrames <= 1
+            if (!hasFrame) {
+                tryNextCandidate("no frame after 6s")
+            } else if (stuckBuffering) {
+                tryNextCandidate("stuck buffering on frame 1")
+            }
         }
         firstFrameWatchdog = r
-        main.postDelayed(r, 5000L)
+        main.postDelayed(r, 6000L)
     }
 
     private fun cancelWatchdog() {
@@ -450,6 +477,7 @@ class HeadlessPlayer(
         val nextIdx = candidateIndex + 1
         if (nextIdx >= activeCandidates.size) {
             onLog("All ${activeCandidates.size} stream candidates failed ($reason)")
+            onAllCandidatesFailed?.invoke()
             return
         }
         candidateIndex = nextIdx
@@ -493,7 +521,13 @@ class HeadlessPlayer(
     fun setMutedState(isMuted: Boolean) {
         muted = isMuted
         main.post {
-            player?.volume = if (isMuted) 0f else 1f
+            val exo = player ?: return@post
+            exo.volume = if (isMuted) 0f else 1f
+            val cand = activeCandidates.getOrNull(candidateIndex)
+            if (!isMuted && !activeUsesAudio && cand != null && !cand.audioUrl.isNullOrBlank() && streaming) {
+                val pos = exo.currentPosition.coerceAtLeast(0L)
+                startCandidate(candidateIndex, streamGeneration, seekPosMs = pos)
+            }
         }
     }
 

@@ -94,6 +94,7 @@ class BandTubeFeature(
     private var homeFeed: List<FeedItem> = emptyList()
     private var shortsQueue: List<FeedItem> = emptyList()
     private var shortsIndex = 0
+    private var shortsConsecutiveFails = 0
     private var lastNowJson = ""
     private var lastShortJson = ""
 
@@ -136,9 +137,17 @@ class BandTubeFeature(
             canSendFrame = { streamActive && !pipeFull && bandApps.isConnected() },
             onJpegFrame = { jpeg ->
                 hasVideoFrameForOpen = true
+                shortsConsecutiveFails = 0
                 main.post { if (streamActive) sendFrame(jpeg) }
             },
             onLog = { msg -> appendLog(msg) },
+            onAllCandidatesFailed = {
+                main.post {
+                    if (streamActive && streamMode == "shorts") {
+                        skipBrokenShort("stream failed")
+                    }
+                }
+            },
         )
         p.muted = _status.value.muted
         applyAdaptivePacing(p)
@@ -330,6 +339,7 @@ class BandTubeFeature(
             }
             "OPEN_SHORTS" -> openShortsFeed(forceRefresh = shortsQueue.size <= 1)
             "SHORTS_NEXT" -> {
+                shortsConsecutiveFails = 0
                 if (shortsQueue.size > 1) {
                     shortsIndex = (shortsIndex + 1) % shortsQueue.size
                     val next = shortsQueue[shortsIndex]
@@ -340,6 +350,7 @@ class BandTubeFeature(
                 }
             }
             "SHORTS_PREV" -> {
+                shortsConsecutiveFails = 0
                 if (shortsQueue.size > 1) {
                     shortsIndex = if (shortsIndex - 1 < 0) shortsQueue.size - 1 else shortsIndex - 1
                     val prev = shortsQueue[shortsIndex]
@@ -474,7 +485,18 @@ class BandTubeFeature(
         }
     }
 
+    private fun skipBrokenShort(reason: String) {
+        if (streamMode != "shorts" || shortsQueue.size <= 1 || shortsConsecutiveFails >= 3) return
+        shortsConsecutiveFails++
+        shortsIndex = (shortsIndex + 1) % shortsQueue.size
+        val next = shortsQueue[shortsIndex]
+        appendLog("Short failed ($reason) -> skipping to next ($shortsConsecutiveFails/3)")
+        pushQuickShortHeader(next)
+        openVideoById(next.id, isShort = true)
+    }
+
     private fun openShortsFeed(forceRefresh: Boolean = false) {
+        shortsConsecutiveFails = 0
         val p = ensurePlayer()
         p.stopAndClear()
         currentVideo = null
@@ -588,8 +610,11 @@ class BandTubeFeature(
                     pushCurrentDetails(seq)
                 }
             }.onFailure { err ->
-                if (seq == openSeq.get()) {
-                    appendLog("Resolve failed ($videoId): ${err.message}")
+                main.post {
+                    if (seq == openSeq.get()) {
+                        appendLog("Resolve failed ($videoId): ${err.message}")
+                        if (isShort) skipBrokenShort("resolve failed")
+                    }
                 }
             }
         }

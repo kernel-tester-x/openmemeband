@@ -143,7 +143,7 @@ object YouTubeBackend {
                 val raw = extractor.initialPage.items.filterIsInstance<StreamInfoItem>()
                 for (item in raw) {
                     val vid = extractVideoId(item.url ?: "") ?: continue
-                    val isShort = item.duration in 1..75 || (item.url ?: "").contains("/shorts/")
+                    val isShort = item.duration in 1..90 || (item.url ?: "").contains("/shorts/")
                     val feedItem = FeedItem(
                         id = vid,
                         title = cleanForBand(item.name ?: "YouTube Short").ifEmpty { "YouTube Short" }.take(48),
@@ -197,8 +197,9 @@ object YouTubeBackend {
 
     fun resolveVideo(videoId: String): ResolvedVideo {
         ensureInit()
-        val url = "https://www.youtube.com/watch?v=$videoId"
-        val info = StreamInfo.getInfo(ServiceList.YouTube, url)
+        val watchUrl = "https://www.youtube.com/watch?v=$videoId"
+        val info = runCatching { StreamInfo.getInfo(ServiceList.YouTube, watchUrl) }
+            .getOrElse { StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/shorts/$videoId") }
 
         val candidates = ArrayList<StreamCandidate>(6)
         val seenKeys = HashSet<String>()
