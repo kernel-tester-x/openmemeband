@@ -10,11 +10,13 @@ import club.touchtech.openmemeband.data.StarNudge
 import club.touchtech.openmemeband.diagnostics.LogBook
 import club.touchtech.openmemeband.features.CommunityStore
 import club.touchtech.openmemeband.features.FeatureHub
+import club.touchtech.openmemeband.features.InterconnectBridge
 import club.touchtech.openmemeband.update.AppUpdater
 
 class OpenMemeBandApp : Application() {
     val manager: BandManager by lazy { BandManager(this) }
     val features: FeatureHub by lazy { FeatureHub(this, manager) }
+    val interconnectBridge: InterconnectBridge by lazy { InterconnectBridge(this, features.bandApps) }
     val lastSeen: LastSeenStore by lazy { LastSeenStore(this, manager.link) }
     val batteryHistory: BatteryHistory by lazy { BatteryHistory(this, manager.connection.battery, lastSeen) }
     val starNudge: StarNudge by lazy { StarNudge(this, manager.link) }
@@ -27,6 +29,7 @@ class OpenMemeBandApp : Application() {
         // Before anything opens the database or reads settings.
         AppBackup.applyPending(this)
         features.start()
+        interconnectBridge
         lastSeen
         batteryHistory
         starNudge
@@ -40,6 +43,9 @@ val android.content.Context.bandManager: BandManager
 
 val android.content.Context.features: FeatureHub
     get() = (applicationContext as OpenMemeBandApp).features
+
+val android.content.Context.interconnectBridge: InterconnectBridge
+    get() = (applicationContext as OpenMemeBandApp).interconnectBridge
 
 val android.content.Context.lastSeen: LastSeenStore
     get() = (applicationContext as OpenMemeBandApp).lastSeen

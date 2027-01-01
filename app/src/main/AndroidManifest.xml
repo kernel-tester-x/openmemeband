@@ -70,6 +70,9 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <intent>
+            <action android:name="club.touchtech.openmemeband.INTERCONNECT_WAKE" />
+        </intent>
     </queries>
 
     <application
@@ -184,6 +187,15 @@
             android:name=".service.BandService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
+
+        <service
+            android:name=".features.InterconnectBridgeService"
+            android:exported="true"
+            tools:ignore="ExportedService">
+            <intent-filter>
+                <action android:name="club.touchtech.openmemeband.INTERCONNECT_BRIDGE" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".service.BandPresenceService"
