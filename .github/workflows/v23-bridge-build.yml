@@ -1,0 +1,33 @@
+name: v0.0.23 Bridge Release
+on:
+  push:
+    branches: [v0.0.23-bridge]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          node: "true"
+      - uses: ./.github/actions/band-apps
+        with:
+          key: ""
+          cert: ""
+          require-key: "false"
+      - run: keytool -genkeypair -keystore "$RUNNER_TEMP/k.jks" -alias b -keyalg RSA -keysize 2048 -validity 10000 -storepass bridge12 -keypass bridge12 -dname "CN=Bridge"
+      - env:
+          OMB_RELEASE_KEYSTORE: ${{ runner.temp }}/k.jks
+          OMB_RELEASE_STORE_PASSWORD: bridge12
+          OMB_RELEASE_KEY_ALIAS: b
+          OMB_RELEASE_KEY_PASSWORD: bridge12
+        run: ./gradlew --no-configuration-cache :protocol:test :app:assembleRelease
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk openmemeband-0.0.23-bridge-release.apk
+          gh release view v0.0.23-bridge || gh release create v0.0.23-bridge --prerelease --title "OpenMemeBand 0.0.23 + Discover Faces + Bridge" --notes "v0.0.23 Release + Discover faces + Interconnect Bridge"
+          gh release upload v0.0.23-bridge openmemeband-0.0.23-bridge-release.apk --clobber
