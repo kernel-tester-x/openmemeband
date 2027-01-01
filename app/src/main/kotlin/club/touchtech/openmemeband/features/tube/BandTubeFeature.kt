@@ -127,6 +127,9 @@ class BandTubeFeature(
     @Volatile private var pipeFull = false
     private val inFlight = LinkedHashMap<String, Long>()
     private var lastJpeg: ByteArray? = null
+    private var probed = false
+    private var probing = false
+    private var faSeen = 0
 
     private var statAcks = 0
     private var statBytes = 0
@@ -162,7 +165,10 @@ class BandTubeFeature(
                     pumpNextThumbnail()
                 }
                 if (streamActive) {
+                    val lostBefore = statLost
                     expireFrames()
+                    // A paused video decodes no new frames, so resend the current one after a loss.
+                    if (statLost > lostBefore) player?.requestImmediateFrame()
                     syncPlaybackState()
                     showStats()
                 }
@@ -410,6 +416,7 @@ class BandTubeFeature(
                 streamActive = true
                 p.streaming = true
                 resetFramePipeline()
+                if (!probed) runProbe()
                 if (!userPaused) {
                     p.play()
                 }
@@ -426,6 +433,8 @@ class BandTubeFeature(
                 pumpNextThumbnail()
             }
             "FA" -> {
+                // Log late and unknown ACKs too; they were silently ignored before.
+                if (faSeen++ < 30) appendLog("FA #$arg known=${inFlight.containsKey(arg)}")
                 inFlight[arg]?.let {
                     val sample = (System.currentTimeMillis() - it).coerceIn(10L, 2500L)
                     statRtt += sample
@@ -446,6 +455,12 @@ class BandTubeFeature(
                     }
                 }
                 expireFrames()
+            }
+            "FN" -> {
+                appendLog("Band got an incomplete frame $arg")
+                inFlight.remove(arg.substringBefore(':'))
+                lastJpeg = null
+                pipeFull = inFlight.size >= WINDOW
             }
             "TA" -> {
                 sendingThumb = false
@@ -824,9 +839,34 @@ class BandTubeFeature(
         pipeFull = inFlight.size >= WINDOW
     }
 
+    /** One-off test: which sizes and formats reach the band's onmessage? Replies log as "Band -> PR tag:length". */
+    private fun runProbe() {
+        probed = true
+        probing = true
+        fun plain(tag: String, n: Int) = "PRB${tag}_".padEnd(n, 'x')
+        fun json(tag: String, n: Int) = JSONObject().put("t", "probe").put("d", plain(tag, n)).toString()
+        var at = 0L
+        for (n in listOf(100, 400, 1000, 2700)) {
+            for (msg in listOf(plain("P$n", n), json("J$n", n))) {
+                main.postDelayed({ bandApps.send(PACKAGE, msg) }, at)
+                at += 1500L
+            }
+        }
+        // Back-to-back bursts of 10, first plain, then JSON.
+        main.postDelayed({ repeat(10) { bandApps.send(PACKAGE, plain("B$it", 400)) } }, at)
+        at += 3000L
+        main.postDelayed({ repeat(10) { bandApps.send(PACKAGE, json("C$it", 400)) } }, at)
+        main.postDelayed({
+            probing = false
+            appendLog("Probe done")
+            player?.requestImmediateFrame()
+        }, at + 3000L)
+        appendLog("Probe started, about 20 s")
+    }
+
     private fun sendFrame(jpeg: ByteArray) {
         expireFrames()
-        if (pipeFull) return
+        if (pipeFull || probing) return
         val small = stripApp(jpeg)
         if (small.contentEquals(lastJpeg)) return
         val fid = frameSeq.incrementAndGet().toString()
