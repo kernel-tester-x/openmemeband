@@ -99,6 +99,10 @@ class HeadlessPlayer(
     @Volatile var fsRotate270: Boolean = false
     @Volatile var muted: Boolean = true
     @Volatile var streaming: Boolean = false
+    @Volatile var minIntervalPortraitMs: Long = 135L
+    @Volatile var minIntervalFullMs: Long = 175L
+    @Volatile var maxJpegBytesPortrait: Int = 3000
+    @Volatile var maxJpegBytesFull: Int = 3400
     @Volatile private var videoW: Int = 320
     @Volatile private var videoH: Int = 180
     @Volatile private var lastCaptureMs: Long = 0L
@@ -231,7 +235,7 @@ class HeadlessPlayer(
                     texture.getTransformMatrix(stMatrix)
                     hasFrame = true
                     if (!streaming || !canSendFrame()) return@setOnFrameAvailableListener
-                    val minInterval = if (mode == FrameMode.PORTRAIT) 150L else 200L
+                    val minInterval = if (mode == FrameMode.PORTRAIT) minIntervalPortraitMs else minIntervalFullMs
                     val now = System.currentTimeMillis()
                     if (now - lastCaptureMs < minInterval) return@setOnFrameAvailableListener
                     lastCaptureMs = now
@@ -351,7 +355,7 @@ class HeadlessPlayer(
         bmp.copyPixelsFromBuffer(buf)
 
         val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(34, 26, 20, 14) else intArrayOf(28, 22, 16, 12)
-        val maxBytes = if (curMode == FrameMode.PORTRAIT) 3200 else 3600
+        val maxBytes = if (curMode == FrameMode.PORTRAIT) maxJpegBytesPortrait else maxJpegBytesFull
         var jpeg: ByteArray? = null
         for (q in qualities) {
             val baos = ByteArrayOutputStream(3072)

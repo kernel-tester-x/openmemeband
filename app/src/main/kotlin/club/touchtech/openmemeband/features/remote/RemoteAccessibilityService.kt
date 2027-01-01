@@ -16,6 +16,7 @@ import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 enum class GesturePath {
     TRUE_DRAG,
@@ -79,6 +80,36 @@ class RemoteAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit
+
+    /**
+     * Captures visible text from the active phone window in reading order (used by Band AI's
+     * "Read Screen" preset). Depth- and node-bounded so it stays fast and safe.
+     */
+    fun captureScreenText(maxChars: Int = 1600): String? = runCatching {
+        val root = rootInActiveWindow ?: return null
+        val out = StringBuilder()
+        val seen = LinkedHashSet<String>()
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 24 || visited >= 240 || out.length >= maxChars) return
+            visited++
+            val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (label != null && seen.add(label)) {
+                if (out.isNotEmpty()) out.append('\n')
+                out.append(label)
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                if (visited >= 240 || out.length >= maxChars) break
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+
+        walk(root, 0)
+        out.toString().take(maxChars).ifBlank { null }
+    }.getOrNull()
 
     private fun dispatchOnMain(
         gesture: GestureDescription,

@@ -1,0 +1,582 @@
+<template>
+  <div class="page">
+    <!-- HOME VIEW -->
+    <scroll if="{{ view === 'home' }}" class="scrollBox" scroll-y="true">
+      <div class="header">
+        <text class="title">BAND AI</text>
+        <text class="{{ linked ? 'badgeOn' : 'badgeOff' }}">{{ linked ? modelLabel : 'Offline' }}</text>
+      </div>
+
+      <!-- Pending Two-Way Approval Alert Banner -->
+      <div if="{{ pendingApproval }}" class="approvalBanner" onclick="openApproval">
+        <text class="bannerEyebrow">ACTION NEEDED</text>
+        <text class="bannerTitle">{{ approvalTitle }}</text>
+        <text class="bannerHint">Tap to Approve / Deny</text>
+      </div>
+
+      <!-- Primary Voice AI Trigger -->
+      <div class="voiceBtn" onclick="startVoice">
+        <text class="voiceTitle">VOICE AI</text>
+        <text class="voiceSub">Tap &amp; speak to phone/buds</text>
+      </div>
+
+      <!-- Context-Aware Read Screen -->
+      <div class="actionCard" onclick="readScreen">
+        <text class="cardTitle">Read Screen</text>
+        <text class="cardSub">Explain what's on phone</text>
+      </div>
+
+      <!-- Quick Presets -->
+      <text class="section">QUICK ASK</text>
+      <div class="presetRow" onclick="askPreset('fact')">
+        <text class="presetText">Daily Smart Tip</text>
+      </div>
+      <div class="presetRow" onclick="askPreset('translate')">
+        <text class="presetText">Hindi / Eng Phrase</text>
+      </div>
+      <div class="presetRow" onclick="askPreset('debug')">
+        <text class="presetText">Code Debug Check</text>
+      </div>
+
+      <!-- Utilities -->
+      <div if="{{ lastAnswer }}" class="ghostBtn" onclick="openLastAnswer">
+        <text class="ghostText">Last Answer</text>
+      </div>
+      <div class="ghostBtn" onclick="openOffline">
+        <text class="ghostText">Offline Quick-Ref</text>
+      </div>
+    </scroll>
+
+    <!-- BUSY (LISTENING / THINKING) VIEW -->
+    <div if="{{ view === 'busy' }}" class="centerBox">
+      <text class="busyPill">{{ busyPhase }}</text>
+      <text class="busyTitle">{{ busyText }}</text>
+      <div class="cancelBtn" onclick="cancelBusy">
+        <text class="cancelText">Cancel</text>
+      </div>
+    </div>
+
+    <!-- ANSWER VIEW -->
+    <scroll if="{{ view === 'answer' }}" class="scrollBox" scroll-y="true">
+      <text class="section">{{ answerTitle }}</text>
+      <div class="answerCard">
+        <text class="answerBody">{{ answerBody }}</text>
+      </div>
+
+      <div class="followRow">
+        <div class="chipBtn" onclick="followUp('shorter')">
+          <text class="chipText">Shorter</text>
+        </div>
+        <div class="chipBtn" onclick="followUp('more')">
+          <text class="chipText">More</text>
+        </div>
+      </div>
+      <div class="voiceMini" onclick="startVoice">
+        <text class="voiceMiniText">Ask Again (Voice)</text>
+      </div>
+      <div class="ghostBtn" onclick="goHome">
+        <text class="ghostText">Back</text>
+      </div>
+    </scroll>
+
+    <!-- TWO-WAY APPROVAL CONSOLE VIEW -->
+    <scroll if="{{ view === 'approval' }}" class="scrollBox" scroll-y="true">
+      <text class="bannerEyebrow">AGENT APPROVAL</text>
+      <div class="answerCard">
+        <text class="approvalHead">{{ approvalTitle }}</text>
+        <text class="answerBody">{{ approvalBody }}</text>
+      </div>
+      <div class="approveBtn" onclick="sendDecision('approve')">
+        <text class="decisionText">APPROVE</text>
+      </div>
+      <div class="retryBtn" onclick="sendDecision('retry')">
+        <text class="decisionText">RETRY</text>
+      </div>
+      <div class="denyBtn" onclick="sendDecision('deny')">
+        <text class="decisionText">DENY</text>
+      </div>
+      <div class="ghostBtn" onclick="goHome">
+        <text class="ghostText">Later</text>
+      </div>
+    </scroll>
+
+    <!-- OFFLINE QUICK-REF VIEW -->
+    <scroll if="{{ view === 'offline' }}" class="scrollBox" scroll-y="true">
+      <text class="section">OFFLINE REF</text>
+      <div for="{{ (i, item) in offlineItems }}" class="refCard">
+        <text class="refTitle">{{ item.k }}</text>
+        <text class="refBody">{{ item.v }}</text>
+      </div>
+      <div class="ghostBtn" onclick="goHome">
+        <text class="ghostText">Back</text>
+      </div>
+    </scroll>
+  </div>
+</template>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #000000;
+}
+.scrollBox {
+  position: absolute;
+  left: 0px;
+  top: 0px;
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  padding: 44px 12px 64px 12px;
+}
+.centerBox {
+  position: absolute;
+  left: 0px;
+  top: 0px;
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 44px 14px 48px 14px;
+}
+.header {
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.title {
+  font-size: 16px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+}
+.badgeOn {
+  margin-top: 4px;
+  font-size: 13px;
+  color: #4dd0e1;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.badgeOff {
+  margin-top: 4px;
+  font-size: 13px;
+  color: #ff8a65;
+  text-align: center;
+}
+.approvalBanner {
+  flex-direction: column;
+  background-color: #2b1d08;
+  border-width: 2px;
+  border-color: #ffb74d;
+  border-radius: 18px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.bannerEyebrow {
+  font-size: 12px;
+  font-weight: bold;
+  color: #ffb74d;
+  text-align: center;
+}
+.bannerTitle {
+  margin-top: 4px;
+  font-size: 16px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+.bannerHint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #ffe0b2;
+  text-align: center;
+}
+.voiceBtn {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  height: 76px;
+  border-radius: 24px;
+  background-color: #006978;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
+.voiceTitle {
+  font-size: 20px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+}
+.voiceSub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #b2ebf2;
+  text-align: center;
+}
+.actionCard {
+  flex-direction: column;
+  justify-content: center;
+  height: 64px;
+  border-radius: 18px;
+  background-color: #182230;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+}
+.cardTitle {
+  font-size: 18px;
+  font-weight: bold;
+  color: #90caf9;
+}
+.cardSub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #b0bec5;
+}
+.section {
+  font-size: 12px;
+  font-weight: bold;
+  color: #8c8c8c;
+  text-align: center;
+  margin-top: 4px;
+  margin-bottom: 6px;
+}
+.presetRow {
+  height: 46px;
+  border-radius: 14px;
+  background-color: #161616;
+  justify-content: center;
+  padding: 0px 14px;
+  margin-bottom: 8px;
+}
+.presetText {
+  font-size: 16px;
+  color: #f0f0f0;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.ghostBtn {
+  height: 44px;
+  border-radius: 22px;
+  background-color: #1f1f1f;
+  justify-content: center;
+  align-items: center;
+  margin-top: 8px;
+}
+.ghostText {
+  font-size: 16px;
+  font-weight: bold;
+  color: #e0e0e0;
+  text-align: center;
+}
+.busyPill {
+  font-size: 14px;
+  font-weight: bold;
+  color: #4dd0e1;
+  text-align: center;
+  margin-bottom: 12px;
+}
+.busyTitle {
+  width: 180px;
+  font-size: 18px;
+  color: #ffffff;
+  text-align: center;
+  margin-bottom: 24px;
+}
+.cancelBtn {
+  width: 128px;
+  height: 46px;
+  border-radius: 23px;
+  background-color: #2c1414;
+  justify-content: center;
+  align-items: center;
+}
+.cancelText {
+  font-size: 16px;
+  font-weight: bold;
+  color: #ef9a9a;
+}
+.answerCard {
+  flex-direction: column;
+  border-radius: 18px;
+  background-color: #141414;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.approvalHead {
+  font-size: 17px;
+  font-weight: bold;
+  color: #ffffff;
+  margin-bottom: 6px;
+}
+.answerBody {
+  font-size: 16px;
+  color: #f2f2f2;
+  line-height: 22px;
+}
+.followRow {
+  flex-direction: row;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.chipBtn {
+  width: 90px;
+  height: 42px;
+  border-radius: 16px;
+  background-color: #1c2633;
+  justify-content: center;
+  align-items: center;
+}
+.chipText {
+  font-size: 15px;
+  font-weight: bold;
+  color: #90caf9;
+}
+.voiceMini {
+  height: 46px;
+  border-radius: 23px;
+  background-color: #006978;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 4px;
+}
+.voiceMiniText {
+  font-size: 16px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.approveBtn {
+  height: 48px;
+  border-radius: 20px;
+  background-color: #1b5e20;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.retryBtn {
+  height: 46px;
+  border-radius: 20px;
+  background-color: #7c4a03;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.denyBtn {
+  height: 46px;
+  border-radius: 20px;
+  background-color: #7f1d1d;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.decisionText {
+  font-size: 17px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.refCard {
+  flex-direction: column;
+  border-radius: 16px;
+  background-color: #151515;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+.refTitle {
+  font-size: 15px;
+  font-weight: bold;
+  color: #4dd0e1;
+  margin-bottom: 4px;
+}
+.refBody {
+  font-size: 14px;
+  color: #e0e0e0;
+  line-height: 19px;
+}
+</style>
+
+<script>
+import { createLink } from '../../../../shared/link.js'
+
+let interconnect = null
+let brightness = null
+let vibrator = null
+try { interconnect = require('@system.interconnect') } catch (e) {}
+try { brightness = require('@system.brightness') } catch (e) {}
+try { vibrator = require('@system.vibrator') } catch (e) {}
+
+let link = null
+let screenKept = false
+
+const OFFLINE_ITEMS = [
+  { k: 'Units', v: '1 mi = 1.61 km\n1 kg = 2.20 lb\n0 C = 32 F | 100 C = 212 F' },
+  { k: 'HTTP Codes', v: '200 OK | 301 Moved\n401 Unauth | 403 Denied\n404 Missing | 429 Limit\n500 Server Err' },
+  { k: 'Git Basics', v: 'git status / diff\ngit add -p\ngit commit --amend\ngit log --oneline -5' },
+  { k: '4-7-8 Calm', v: 'Inhale 4 sec\nHold 7 sec\nExhale 8 sec\nRepeat 4 cycles' }
+]
+
+export default {
+  private: {
+    view: 'home',
+    linked: false,
+    modelLabel: 'Ready',
+    busyPhase: 'THINKING',
+    busyText: 'Waiting for phone...',
+    answerTitle: 'ANSWER',
+    answerBody: '',
+    lastAnswer: '',
+    pendingApproval: false,
+    approvalId: '',
+    approvalTitle: '',
+    approvalBody: '',
+    offlineItems: OFFLINE_ITEMS
+  },
+
+  onInit() {
+    this.keepOn(true)
+    link = createLink(interconnect, {
+      hello: { v: 1 },
+      onOpen: () => { this.linked = true },
+      onClose: () => { this.linked = false },
+      onMessage: (msg) => this.onMsg(msg)
+    })
+  },
+
+  onShow() {
+    this.keepOn(true)
+  },
+
+  onHide() {
+    this.keepOn(false)
+  },
+
+  onDestroy() {
+    this.keepOn(false)
+    if (link) link.stop()
+  },
+
+  onBackPress() {
+    if (this.view !== 'home') {
+      this.view = 'home'
+      return true
+    }
+    return false
+  },
+
+  keepOn(on) {
+    if (!brightness || screenKept === on) return
+    screenKept = on
+    try { brightness.setKeepScreenOn({ keepScreenOn: on }) } catch (e) {}
+  },
+
+  buzz(mode) {
+    if (!vibrator) return
+    try { vibrator.vibrate({ mode: mode || 'short' }) } catch (e) {}
+  },
+
+  send(obj) {
+    if (link) link.send(obj)
+  },
+
+  onMsg(msg) {
+    this.linked = true
+    if (msg.t === 'cfg') {
+      if (typeof msg.model === 'string' && msg.model) this.modelLabel = msg.model
+      return
+    }
+    if (msg.t === 'status') {
+      this.busyPhase = (typeof msg.phase === 'string' ? msg.phase : 'BUSY').toUpperCase()
+      this.busyText = typeof msg.text === 'string' ? msg.text : 'Working...'
+      this.view = 'busy'
+      if (msg.phase === 'listening') this.buzz('short')
+      return
+    }
+    if (msg.t === 'answer') {
+      this.answerTitle = typeof msg.title === 'string' && msg.title ? msg.title.toUpperCase() : 'ANSWER'
+      this.answerBody = typeof msg.text === 'string' ? msg.text : ''
+      this.lastAnswer = this.answerBody
+      this.view = 'answer'
+      this.buzz('short')
+      return
+    }
+    if (msg.t === 'approval') {
+      this.approvalId = typeof msg.id === 'string' ? msg.id : ''
+      this.approvalTitle = typeof msg.title === 'string' ? msg.title : 'Agent Request'
+      this.approvalBody = typeof msg.body === 'string' ? msg.body : ''
+      this.pendingApproval = true
+      this.view = 'approval'
+      this.buzz('long')
+      return
+    }
+    if (msg.t === 'clear_approval') {
+      this.pendingApproval = false
+      if (this.view === 'approval') this.view = 'home'
+    }
+  },
+
+  startVoice() {
+    this.buzz('short')
+    this.busyPhase = 'LISTENING'
+    this.busyText = 'Starting phone mic...'
+    this.view = 'busy'
+    this.send({ t: 'voice' })
+  },
+
+  readScreen() {
+    this.buzz('short')
+    this.busyPhase = 'READING'
+    this.busyText = 'Scanning phone screen...'
+    this.view = 'busy'
+    this.send({ t: 'read_screen' })
+  },
+
+  askPreset(kind) {
+    this.buzz('short')
+    this.busyPhase = 'THINKING'
+    this.busyText = 'Asking Band AI...'
+    this.view = 'busy'
+    this.send({ t: 'preset', k: kind })
+  },
+
+  followUp(mode) {
+    this.buzz('short')
+    this.busyPhase = 'THINKING'
+    this.busyText = mode === 'shorter' ? 'Making it shorter...' : 'Getting more detail...'
+    this.view = 'busy'
+    this.send({ t: 'follow', m: mode })
+  },
+
+  cancelBusy() {
+    this.send({ t: 'cancel' })
+    this.view = 'home'
+  },
+
+  openLastAnswer() {
+    if (!this.lastAnswer) return
+    this.answerBody = this.lastAnswer
+    this.view = 'answer'
+  },
+
+  openApproval() {
+    if (this.pendingApproval) this.view = 'approval'
+  },
+
+  sendDecision(choice) {
+    this.buzz('short')
+    const id = this.approvalId
+    this.pendingApproval = false
+    this.view = 'home'
+    this.send({ t: 'decision', id, c: choice })
+  },
+
+  openOffline() {
+    this.view = 'offline'
+  },
+
+  goHome() {
+    this.view = 'home'
+  }
+}
+</script>

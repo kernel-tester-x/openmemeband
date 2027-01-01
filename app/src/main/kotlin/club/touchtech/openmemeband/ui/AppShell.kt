@@ -63,6 +63,7 @@ import club.touchtech.openmemeband.ui.band.StoreScreen
 import club.touchtech.openmemeband.ui.band.QrCodesScreen
 import club.touchtech.openmemeband.ui.band.TasksScreen
 import club.touchtech.openmemeband.ui.band.WorldClocksScreen
+import club.touchtech.openmemeband.ui.bandsettings.BandAiScreen
 import club.touchtech.openmemeband.ui.bandsettings.BandLayoutScreen
 import club.touchtech.openmemeband.ui.bandsettings.DisplayLockScreen
 import club.touchtech.openmemeband.ui.bandsettings.BandRemoteScreen
@@ -204,6 +205,7 @@ private fun RouteScreen(route: Route) {
         is Route.Store -> StoreScreen(route.path)
         Route.Navigation -> NavigationScreen()
         Route.QrCodes -> QrCodesScreen()
+        Route.BandAi -> BandAiScreen()
         Route.BandRemote -> BandRemoteScreen()
         Route.BandTube -> BandTubeScreen()
         Route.DisplayLock -> DisplayLockScreen()

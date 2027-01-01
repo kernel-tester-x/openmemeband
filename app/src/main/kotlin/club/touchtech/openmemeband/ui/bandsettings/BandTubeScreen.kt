@@ -31,6 +31,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import club.touchtech.openmemeband.R
 import club.touchtech.openmemeband.features.FileJob
 import club.touchtech.openmemeband.features.tube.BandTubeFeature
+import club.touchtech.openmemeband.features.tube.TubeQuality
 import club.touchtech.openmemeband.ui.band.CollectBandMessages
 import club.touchtech.openmemeband.ui.band.ConfirmDialog
 import club.touchtech.openmemeband.ui.band.FacesAppsViewModel
@@ -38,6 +39,7 @@ import club.touchtech.openmemeband.ui.band.JobCard
 import club.touchtech.openmemeband.ui.components.IconTile
 import club.touchtech.openmemeband.ui.components.ListRow
 import club.touchtech.openmemeband.ui.components.PillButton
+import club.touchtech.openmemeband.ui.components.PillStyle
 import club.touchtech.openmemeband.ui.components.PushedScreen
 import club.touchtech.openmemeband.ui.components.RowGroup
 import club.touchtech.openmemeband.ui.components.SectionTitle
@@ -101,6 +103,28 @@ fun BandTubeScreen() {
                     }
                 },
             )
+        }
+        item {
+            val c = Omb.colors
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp)).background(c.surfaceContainer).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(stringResource(R.string.bt_quality_title), style = Omb.text.rowTitle, color = c.text)
+                Text(stringResource(R.string.bt_quality_sub), style = Omb.text.rowSub, color = c.textSecondary)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TubeQuality.entries.forEach { q ->
+                        val selected = status.quality == q
+                        PillButton(
+                            text = q.label,
+                            onClick = { vm.setBandTubeQuality(q) },
+                            modifier = Modifier.weight(1f),
+                            style = if (selected) PillStyle.FILLED else PillStyle.OUTLINED,
+                            content = if (selected) c.onPrimary else c.primary,
+                        )
+                    }
+                }
+            }
         }
         item {
             RowGroup {

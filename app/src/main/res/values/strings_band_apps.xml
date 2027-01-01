@@ -1,5 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Built-in Band AI -->
+    <string name="ba_title">Band AI</string>
+    <string name="ba_desc">Voice AI, Read Screen &amp; Two-Way Agent Approvals on your band</string>
+    <string name="ba_settings_sub">Voice AI &amp; Agent Console · Settings</string>
+    <string name="ba_hero">Your AI assistant, on your wrist</string>
+    <string name="ba_status_connected">Connected</string>
+    <string name="ba_status_ready">Ready</string>
+    <string name="ba_status_needs_key">Needs API key</string>
+    <string name="ba_status_missing">Not installed</string>
+    <string name="ba_body_connected">Band AI is open on your band (%1$s).</string>
+    <string name="ba_body_ready">Open Band AI on your band to use Voice AI, Read Screen, and Approvals (%1$s).</string>
+    <string name="ba_body_needs_key">Add a Gemini or OpenAI-compatible API key below (or point to a local endpoint).</string>
+    <string name="ba_body_missing">Band AI isn’t on your band yet. Install it to use Voice AI &amp; Approvals from your wrist.</string>
+    <string name="ba_body_missing_no_file">Band AI isn’t on your band. Install band-ai.rpk from Faces &amp; apps.</string>
+    <string name="ba_open_on_band">Open on band</string>
+    <string name="ba_mic_row">Voice AI microphone</string>
+    <string name="ba_mic_on">Allowed · tap to start listening now</string>
+    <string name="ba_mic_off">Not allowed · tap to grant microphone access</string>
+    <string name="ba_wake_notify">Wake band on approval</string>
+    <string name="ba_wake_notify_sub">Send a haptic notification when an AI approval arrives while screen is off</string>
+    <string name="ba_backend_title">AI Provider &amp; Model</string>
+    <string name="ba_api_key_label">API key</string>
+    <string name="ba_api_key_hint">Paste Gemini, DeepSeek, Groq, or OpenRouter key</string>
+    <string name="ba_model_label">Model name</string>
+    <string name="ba_endpoint_label">OpenAI-compatible endpoint URL</string>
+    <string name="ba_save_config">Save AI config</string>
+    <string name="ba_ask_title">Ask Band AI &amp; send to wrist</string>
+    <string name="ba_ask_hint">Type a question…</string>
+    <string name="ba_approval_title">Two-Way Agent Approval Console</string>
+    <string name="ba_approval_sub">Push an approval card to your band and receive Approve / Retry / Deny from your wrist.</string>
+    <string name="ba_approval_head_hint">Action title (e.g. Deploy Build 112)</string>
+    <string name="ba_approval_body_hint">3-line summary for your wrist…</string>
+    <string name="ba_approval_send">Send to wrist</string>
+    <string name="ba_remove_q">Remove Band AI from your band?</string>
+
     <!-- Built-in Band Remote -->
     <string name="br_title">Band Remote</string>
     <string name="br_desc">Control swipes, taps, cursor &amp; volume from your band</string>
@@ -47,6 +82,8 @@
     <string name="bt_body_missing">BandTube isn’t on your band yet. Install it to watch YouTube on your wrist.</string>
     <string name="bt_body_missing_no_file">BandTube isn’t on your band. Install the band-tube .rpk from Faces &amp; apps.</string>
     <string name="bt_open_on_band">Open on band</string>
+    <string name="bt_quality_title">Adaptive FPS &amp; Latency</string>
+    <string name="bt_quality_sub">Auto-tunes frame rate and JPEG size from live Bluetooth ACK speed</string>
     <string name="bt_mute">Mute phone audio</string>
     <string name="bt_mute_sub">Keep phone silent while streaming frames to the band</string>
     <string name="bt_refresh_feed">Refresh Home feed</string>

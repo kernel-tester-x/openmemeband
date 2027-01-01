@@ -31,7 +31,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +46,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import club.touchtech.openmemeband.R
@@ -56,6 +54,7 @@ import club.touchtech.openmemeband.features.FileJob
 import club.touchtech.openmemeband.features.MapsNavigation
 import club.touchtech.openmemeband.features.Picture
 import club.touchtech.openmemeband.features.QrCodes
+import club.touchtech.openmemeband.features.ai.BandAiFeature
 import club.touchtech.openmemeband.features.remote.BandRemoteFeature
 import club.touchtech.openmemeband.features.tube.BandTubeFeature
 import club.touchtech.openmemeband.lastSeen
@@ -86,6 +85,7 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
     val fileName by vm.fileName.collectAsStateWithLifecycle()
     val bundledNav by vm.bundledNav.collectAsStateWithLifecycle()
     val bundledQr by vm.bundledQr.collectAsStateWithLifecycle()
+    val bundledAi by vm.bundledAi.collectAsStateWithLifecycle()
     val bundledRemote by vm.bundledRemote.collectAsStateWithLifecycle()
     val bundledTube by vm.bundledTube.collectAsStateWithLifecycle()
     val previews by vm.facePreviews.collectAsStateWithLifecycle()
@@ -108,6 +108,10 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
     }
     val installQr: () -> Unit = {
         vm.installBundled(bundledQr, Route.FacesApps)
+        scope.launch { list.animateScrollToItem(0) }
+    }
+    val installAi: () -> Unit = {
+        vm.installBundled(bundledAi, Route.FacesApps)
         scope.launch { list.animateScrollToItem(0) }
     }
     val installRemote: () -> Unit = {
@@ -200,6 +204,15 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
                                     onOpen = { navigator.push(Route.QrCodes) },
                                     onUpdate = installQr,
                                 )
+                            } else if (app.packageName == BandAiFeature.PACKAGE) {
+                                OurAppRow(
+                                    app, bundledAi, appIcons[app.packageName], R.drawable.ic_bolt,
+                                    name = stringResource(R.string.ba_title),
+                                    sub = stringResource(R.string.ba_settings_sub),
+                                    enabled = !working,
+                                    onOpen = { navigator.push(Route.BandAi) },
+                                    onUpdate = installAi,
+                                )
                             } else if (app.packageName == BandRemoteFeature.PACKAGE) {
                                 OurAppRow(
                                     app, bundledRemote, appIcons[app.packageName], R.drawable.ic_phone_android,
@@ -228,12 +241,19 @@ fun FacesAppsScreen(vm: FacesAppsViewModel = viewModel(), setup: SetupViewModel 
         }
         val suggestNav = bundledNav != null && a.none { it.packageName == MapsNavigation.NAV_APP }
         val suggestQr = bundledQr != null && a.none { it.packageName == QrCodes.APP }
+        val suggestAi = bundledAi != null && a.none { it.packageName == BandAiFeature.PACKAGE }
         val suggestRemote = bundledRemote != null && a.none { it.packageName == BandRemoteFeature.PACKAGE }
         val suggestTube = bundledTube != null && a.none { it.packageName == BandTubeFeature.PACKAGE }
-        if (suggestNav || suggestQr || suggestRemote || suggestTube) {
+        if (suggestNav || suggestQr || suggestAi || suggestRemote || suggestTube) {
             item(key = "suggested-head") { SectionTitle(stringResource(R.string.band_suggested)) }
             item(key = "suggested") {
                 RowGroup {
+                    if (suggestAi) row {
+                        SuggestedAppRow(
+                            stringResource(R.string.ba_title), stringResource(R.string.ba_desc),
+                            appIcons[BandAiFeature.PACKAGE], R.drawable.ic_bolt, enabled = !working, onInstall = installAi,
+                        )
+                    }
                     if (suggestNav) row {
                         SuggestedAppRow(
                             stringResource(R.string.band_nav_app_name), stringResource(R.string.band_nav_app_desc),
@@ -579,6 +599,6 @@ private fun TrashButton(label: String, enabled: Boolean, onClick: () -> Unit) {
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(painterResource(R.drawable.ic_delete_outline), null, Modifier.size(22.dp), tint = Omb.colors.text.copy(alpha = if (enabled) 1f else 0.4f))
+        Icon(painterResource(R.drawable.ic_delete_outline), null, Modifier.size(22.dp), tint = Omb.colors.textSecondary)
     }
 }

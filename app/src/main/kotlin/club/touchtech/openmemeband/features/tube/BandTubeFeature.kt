@@ -25,10 +25,22 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class TubeQuality(val id: String, val label: String) {
+    SAFE("safe", "Safe"),
+    BALANCED("balanced", "Balanced"),
+    TURBO("turbo", "Turbo"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): TubeQuality = entries.firstOrNull { it.id == id } ?: BALANCED
+    }
+}
+
 data class BandTubeStatus(
     val bandConnected: Boolean = false,
     val streaming: Boolean = false,
     val muted: Boolean = true,
+    val quality: TubeQuality = TubeQuality.BALANCED,
     val nowPlaying: String = "",
     val statsLine: String = "Idle",
     val logs: List<String> = emptyList(),
@@ -47,8 +59,11 @@ class BandTubeFeature(
         const val PACKAGE = "com.marvis.bandtube"
         private const val WINDOW = 1
         private const val MAX_DETAILS_BYTES = 4200
+        private const val PREFS = "band_tube_prefs"
+        private const val KEY_QUALITY = "quality_mode"
     }
 
+    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(2)
     private val frameSeq = AtomicInteger(0)
@@ -71,6 +86,7 @@ class BandTubeFeature(
     private var statAcks = 0
     private var statBytes = 0
     private var statRtt = 0L
+    private var smoothedRttMs = 100.0
     private var statLost = 0
     private var statSince = System.currentTimeMillis()
 
@@ -85,7 +101,9 @@ class BandTubeFeature(
     @Volatile private var sendingThumb = false
     private var thumbStartedAt = 0L
 
-    private val _status = MutableStateFlow(BandTubeStatus())
+    private val _status = MutableStateFlow(
+        BandTubeStatus(quality = TubeQuality.fromId(prefs.getString(KEY_QUALITY, TubeQuality.BALANCED.id))),
+    )
     val status: StateFlow<BandTubeStatus> = _status.asStateFlow()
 
     private val ticker = object : Runnable {
@@ -123,6 +141,7 @@ class BandTubeFeature(
             onLog = { msg -> appendLog(msg) },
         )
         p.muted = _status.value.muted
+        applyAdaptivePacing(p)
         p.init()
         player = p
         if (!tickerRunning) {
@@ -130,6 +149,69 @@ class BandTubeFeature(
             main.postDelayed(ticker, 1000L)
         }
         return p
+    }
+
+    fun setQuality(mode: TubeQuality) {
+        prefs.edit().putString(KEY_QUALITY, mode.id).apply()
+        _status.update { it.copy(quality = mode) }
+        player?.let { applyAdaptivePacing(it) }
+        appendLog("Quality mode -> ${mode.label}")
+    }
+
+    private fun applyAdaptivePacing(p: HeadlessPlayer) {
+        val rtt = smoothedRttMs
+        when (_status.value.quality) {
+            TubeQuality.SAFE -> {
+                p.minIntervalPortraitMs = 170L
+                p.minIntervalFullMs = 220L
+                p.maxJpegBytesPortrait = 2800
+                p.maxJpegBytesFull = 3200
+            }
+            TubeQuality.BALANCED -> {
+                when {
+                    rtt < 95.0 -> {
+                        p.minIntervalPortraitMs = 115L
+                        p.minIntervalFullMs = 150L
+                        p.maxJpegBytesPortrait = 3000
+                        p.maxJpegBytesFull = 3400
+                    }
+                    rtt > 160.0 -> {
+                        p.minIntervalPortraitMs = 185L
+                        p.minIntervalFullMs = 230L
+                        p.maxJpegBytesPortrait = 2400
+                        p.maxJpegBytesFull = 2800
+                    }
+                    else -> {
+                        p.minIntervalPortraitMs = 140L
+                        p.minIntervalFullMs = 185L
+                        p.maxJpegBytesPortrait = 2800
+                        p.maxJpegBytesFull = 3200
+                    }
+                }
+            }
+            TubeQuality.TURBO -> {
+                when {
+                    rtt < 110.0 -> {
+                        p.minIntervalPortraitMs = 90L
+                        p.minIntervalFullMs = 125L
+                        p.maxJpegBytesPortrait = 2500
+                        p.maxJpegBytesFull = 3000
+                    }
+                    rtt > 170.0 -> {
+                        p.minIntervalPortraitMs = 165L
+                        p.minIntervalFullMs = 210L
+                        p.maxJpegBytesPortrait = 2200
+                        p.maxJpegBytesFull = 2600
+                    }
+                    else -> {
+                        p.minIntervalPortraitMs = 115L
+                        p.minIntervalFullMs = 150L
+                        p.maxJpegBytesPortrait = 2400
+                        p.maxJpegBytesFull = 2800
+                    }
+                }
+            }
+        }
     }
 
     fun openOnBand(): Boolean {
@@ -288,7 +370,13 @@ class BandTubeFeature(
                 pumpNextThumbnail()
             }
             "FA" -> {
-                inFlight[arg]?.let { statRtt += System.currentTimeMillis() - it; statAcks++ }
+                inFlight[arg]?.let {
+                    val sample = (System.currentTimeMillis() - it).coerceIn(10L, 1500L)
+                    statRtt += sample
+                    statAcks++
+                    smoothedRttMs = smoothedRttMs * 0.75 + sample * 0.25
+                    player?.let { p -> applyAdaptivePacing(p) }
+                }
                 if (inFlight.containsKey(arg)) {
                     val it = inFlight.keys.iterator()
                     while (it.hasNext()) {
@@ -647,6 +735,9 @@ class BandTubeFeature(
         if (inFlight.size < before) {
             statLost += before - inFlight.size
             lastJpeg = null
+            // Nudge RTT estimate upward on loss so adaptive pacing backs off cleanly.
+            smoothedRttMs = (smoothedRttMs + 45.0).coerceAtMost(280.0)
+            player?.let { applyAdaptivePacing(it) }
         }
         pipeFull = inFlight.size >= WINDOW
     }
@@ -689,7 +780,8 @@ class BandTubeFeature(
         val ack = if (statAcks > 0) statRtt / statAcks else 0L
         val line = String.format(
             Locale.US,
-            "%.1f fps · %.1f KB/s · ack %d ms · lost %d",
+            "%s · %.1f fps · %.1f KB/s · ack %d ms · lost %d",
+            _status.value.quality.label,
             statAcks / secs,
             statBytes / 1024.0 / secs,
             ack,
@@ -719,6 +811,6 @@ class BandTubeFeature(
     }
 
     fun report(): List<String> = listOf(
-        "BandTube: connected=${_status.value.bandConnected}, streaming=${_status.value.streaming}, stats=${_status.value.statsLine}",
+        "BandTube: connected=${_status.value.bandConnected}, streaming=${_status.value.streaming}, quality=${_status.value.quality.id}, stats=${_status.value.statsLine}",
     )
 }

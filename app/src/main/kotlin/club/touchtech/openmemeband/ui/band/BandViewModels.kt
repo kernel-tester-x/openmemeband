@@ -375,6 +375,7 @@ class FacesAppsViewModel(application: Application) : BandScreenViewModel(applica
 
     private val _bundledNav = MutableStateFlow<BundledApp?>(null)
     private val _bundledQr = MutableStateFlow<BundledApp?>(null)
+    private val _bundledAi = MutableStateFlow<BundledApp?>(null)
     private val _bundledRemote = MutableStateFlow<BundledApp?>(null)
     private val _bundledTube = MutableStateFlow<BundledApp?>(null)
 
@@ -383,6 +384,9 @@ class FacesAppsViewModel(application: Application) : BandScreenViewModel(applica
 
     /** The QR codes .rpk inside this APK; null until read, and in builds without it. */
     val bundledQr: StateFlow<BundledApp?> = _bundledQr.asStateFlow()
+
+    /** The Band AI .rpk inside this APK; null until read, and in builds without it. */
+    val bundledAi: StateFlow<BundledApp?> = _bundledAi.asStateFlow()
 
     /** The Band Remote .rpk inside this APK; null until read, and in builds without it. */
     val bundledRemote: StateFlow<BundledApp?> = _bundledRemote.asStateFlow()
@@ -395,6 +399,7 @@ class FacesAppsViewModel(application: Application) : BandScreenViewModel(applica
             withContext(Dispatchers.IO) {
                 _bundledNav.value = BundledApps.nav(application)?.also { keepIcon(it) }
                 _bundledQr.value = BundledApps.qr(application)?.also { keepIcon(it) }
+                _bundledAi.value = BundledApps.ai(application)?.also { keepIcon(it) }
                 _bundledRemote.value = BundledApps.remote(application)?.also { keepIcon(it) }
                 _bundledTube.value = BundledApps.tube(application)?.also { keepIcon(it) }
             }

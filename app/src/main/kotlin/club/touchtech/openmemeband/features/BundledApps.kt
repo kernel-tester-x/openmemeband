@@ -21,6 +21,9 @@ object BundledApps {
     /** QR codes (bandapp/qr). */
     const val QR_ASSET = "bandapps/omb-qr.rpk"
 
+    /** Band AI (bandapp/band-ai). */
+    const val AI_ASSET = "bandapps/band-ai.rpk"
+
     /** Band Remote (com.marvis.bandremote). */
     const val REMOTE_ASSET = "bandapps/band-remote.rpk"
 
@@ -31,6 +34,7 @@ object BundledApps {
 
     fun nav(context: Context): BundledApp? = get(context, NAV_ASSET)
     fun qr(context: Context): BundledApp? = get(context, QR_ASSET)
+    fun ai(context: Context): BundledApp? = get(context, AI_ASSET)
     fun remote(context: Context): BundledApp? = get(context, REMOTE_ASSET)
     fun tube(context: Context): BundledApp? = get(context, TUBE_ASSET)
 

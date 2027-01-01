@@ -1,7 +1,7 @@
 name: Build band apps
 description: >
   Builds every band app under bandapp/ into rpk-out/, and bundles Navigate, QR codes,
-  Band Remote, and BandTube where the APK build packages them.
+  Band AI, Band Remote, and BandTube where the APK build packages them.
 
 inputs:
   key:
@@ -32,7 +32,14 @@ runs:
           [ -f "$dir/package.json" ] || continue
           (
             cd "$dir"
-            npm ci --ignore-scripts
+            if [ -f package-lock.json ]; then
+              npm ci --ignore-scripts
+            else
+              npm install --no-audit --no-fund --ignore-scripts
+            fi
+            if [ -f make_icon.js ]; then
+              node make_icon.js
+            fi
             if [ -n "$RPK_KEY" ]; then
               mkdir -p sign/release
               printf '%s\n' "$RPK_KEY" > sign/release/private.pem
@@ -46,7 +53,7 @@ runs:
             version=$(node -p "require('./src/manifest.json').versionName")
             rpk="$(ls dist/*.rpk | head -n 1)"
             cp "$rpk" "$GITHUB_WORKSPACE/rpk-out/${app}-${version}-${GITHUB_SHA::7}.rpk"
-            if [ "$app" = "omb-nav" ] || [ "$app" = "omb-qr" ]; then
+            if [ "$app" = "omb-nav" ] || [ "$app" = "omb-qr" ] || [ "$app" = "band-ai" ]; then
               cp "$rpk" "$GITHUB_WORKSPACE/app/build/generated/bandapps/bandapps/$app.rpk"
             fi
           )
@@ -63,3 +70,4 @@ runs:
         ls -lh rpk-out app/build/generated/bandapps/bandapps
         test -f app/build/generated/bandapps/bandapps/omb-nav.rpk
         test -f app/build/generated/bandapps/bandapps/omb-qr.rpk
+        test -f app/build/generated/bandapps/bandapps/band-ai.rpk

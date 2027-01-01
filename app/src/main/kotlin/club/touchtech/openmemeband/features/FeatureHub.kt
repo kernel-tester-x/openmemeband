@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import club.touchtech.openmemeband.data.BandManager
 import club.touchtech.openmemeband.data.LinkState
 import club.touchtech.openmemeband.diagnostics.LogBook
+import club.touchtech.openmemeband.features.ai.BandAiFeature
 import club.touchtech.openmemeband.features.remote.BandRemoteFeature
 import club.touchtech.openmemeband.features.tube.BandTubeFeature
 import club.touchtech.openmemeband.health.HealthHub
@@ -64,6 +65,7 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
     val bandApps = BandAppLink(connection, scope, files.apps)
     val navigation = MapsNavigation(context, bandApps, scope, current)
     val qrCodes = QrCodes(context, bandApps, scope)
+    val bandAi = BandAiFeature(context, bandApps, connection)
     val bandRemote = BandRemoteFeature(context, bandApps)
     val bandTube = BandTubeFeature(context, bandApps)
     val health = HealthHub(context, connection, scope)
@@ -227,7 +229,7 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
             is Incoming.AppPrepared, is Incoming.AppChanged -> files.onBand(event)
             is Incoming.AppStatusRequest, is Incoming.AppMessage -> bandApps.onBand(event)
             Incoming.RejectCall, Incoming.MuteCall, is Incoming.SmsReply, is Incoming.CannedReplies -> calls.onBand(event)
-            Incoming.BandFound, is Incoming.FindPhone, Incoming.SilentModeQuery, is Incoming.SilentModeSet, is Incoming.WearingMode ->
+            Incoming.BandFound, is Incoming.FindPhone, Incoming.SilentModeQuery, Incoming.SilentModeSet, Incoming.WearingMode ->
                 find.onBand(event)
             is Incoming.WeatherRequest, is Incoming.WeatherLocations -> weather.onBand(event)
             Incoming.MusicRequest, is Incoming.MediaButton -> music.onBand(event)
@@ -253,7 +255,7 @@ class FeatureHub(private val context: Context, private val manager: BandManager)
     }
 
     private fun report(): List<String> =
-        notifications.report() + calls.report() + find.report() + weather.report() + music.report() + alarms.report() + schedule.report() + icons.report() + files.report() + bandApps.report() + navigation.report() + qrCodes.report() + bandRemote.report() + bandTube.report() + bandSettings.report() + health.report() +
+        notifications.report() + calls.report() + find.report() + weather.report() + music.report() + alarms.report() + schedule.report() + icons.report() + files.report() + bandApps.report() + navigation.report() + qrCodes.report() + bandAi.report() + bandRemote.report() + bandTube.report() + bandSettings.report() + health.report() +
             calendar.report() + contacts.report() + sos.report() + cycle.report() + camera.report() + support.report() +
             listOf(
                 "Holiday calendar requests (unanswered on purpose): $holidayAsks",

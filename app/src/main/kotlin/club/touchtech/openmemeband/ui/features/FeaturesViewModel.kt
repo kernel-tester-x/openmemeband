@@ -9,6 +9,8 @@ import club.touchtech.openmemeband.features
 import club.touchtech.openmemeband.features.FeatureState
 import club.touchtech.openmemeband.features.WeatherFeed
 import club.touchtech.openmemeband.features.WeatherPlace
+import club.touchtech.openmemeband.features.ai.AiProvider
+import club.touchtech.openmemeband.features.tube.TubeQuality
 import club.touchtech.openmemeband.protocol.features.SettingKind
 import club.touchtech.openmemeband.protocol.features.UserProfile
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +40,7 @@ class FeaturesViewModel(application: Application) : AndroidViewModel(application
     val weatherError = hub.weather.lastError
     val bandApps = hub.files.apps
     val navigation = hub.navigation.status
+    val bandAi = hub.bandAi.status
     val bandRemote = hub.bandRemote.status
     val bandTube = hub.bandTube.status
     val quickReplies = hub.calls.quickReplies
@@ -156,10 +159,31 @@ class FeaturesViewModel(application: Application) : AndroidViewModel(application
         if (!hub.bandTube.openOnBand()) _toast.value = "Connect to the band first."
     }
 
+    fun setBandTubeQuality(mode: TubeQuality) = hub.bandTube.setQuality(mode)
     fun toggleBandTubeMute() = hub.bandTube.toggleMute()
     fun refreshBandTubeFeed() = hub.bandTube.refreshFeed()
     fun searchBandTube(query: String) = hub.bandTube.searchAndSend(query)
     fun stopBandTubeStream() = hub.bandTube.stopStream()
+
+    fun openBandAi() {
+        if (!hub.bandAi.openOnBand()) _toast.value = "Connect to the band first."
+    }
+
+    fun bandAiApiKey(): String = hub.bandAi.currentApiKey()
+
+    fun saveBandAiConfig(provider: AiProvider, apiKey: String, model: String, baseUrl: String) {
+        hub.bandAi.saveConfig(provider, apiKey, model, baseUrl)
+        _toast.value = "Band AI settings saved."
+    }
+
+    fun setBandAiWakeNotify(on: Boolean) = hub.bandAi.setWakeNotify(on)
+    fun triggerBandAiVoice() = hub.bandAi.startVoiceCapture()
+    fun askBandAi(prompt: String) = hub.bandAi.askFromPhone(prompt)
+
+    fun sendBandAiApproval(title: String, body: String) {
+        val ok = hub.bandAi.sendApproval(title, body)
+        _toast.value = if (ok) "Approval sent to your band." else "Sent wake alert; open Band AI on band."
+    }
 
     fun toastShown() {
         _toast.value = null
