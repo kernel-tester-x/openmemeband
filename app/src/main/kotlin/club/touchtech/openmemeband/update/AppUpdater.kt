@@ -40,6 +40,7 @@ data class UpdateInfo(
     val sha256: String,
     val size: Long,
     val changelog: String? = null,
+    val assetUpdatedSec: Long = 0L,
 )
 
 enum class UpdateError { CHECK_FAILED, DOWNLOAD_FAILED, BAD_FILE, INSTALL_FAILED }
@@ -185,9 +186,19 @@ class AppUpdater(private val context: Context) {
             val apk = apkFile(info)
             if (!apk.isFile) {
                 _state.value = UpdateState.Downloading(info, null)
-                val ok = runCatching { download(info) }.onFailure { LogBook.w("Update download failed", it) }
+                val ok = runCatching { download(info) }
                 if (ok.isFailure) {
-                    val error = if (ok.exceptionOrNull() is BadFile) UpdateError.BAD_FILE else UpdateError.DOWNLOAD_FAILED
+                    val err = ok.exceptionOrNull()
+                    if (err is AlreadyCurrent) {
+                        if (err.assetSec > 0L) {
+                            prefs.edit().putLong(K_CHECKED_ASSET_SEC, err.assetSec).apply()
+                        }
+                        LogBook.i("Downloaded APK matches installed version (${BuildConfig.VERSION_CODE}); already up to date")
+                        _state.value = UpdateState.UpToDate(System.currentTimeMillis())
+                        return@launch
+                    }
+                    LogBook.w("Update download failed", err)
+                    val error = if (err is BadFile) UpdateError.BAD_FILE else UpdateError.DOWNLOAD_FAILED
                     _state.value = UpdateState.Failed(error, info)
                     return@launch
                 }
@@ -241,6 +252,7 @@ class AppUpdater(private val context: Context) {
     private fun parseReleaseApi(text: String): UpdateInfo? {
         val j = JSONObject(text)
         val assets = j.optJSONArray("assets") ?: return null
+        val alreadyCheckedSec = prefs.getLong(K_CHECKED_ASSET_SEC, 0L)
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
@@ -252,7 +264,8 @@ class AppUpdater(private val context: Context) {
             val updatedSec = runCatching { Instant.parse(updatedAt).epochSecond }.getOrDefault(0L)
             val rawDigest = a.optString("digest", "")
             val sha256 = rawDigest.removePrefix("sha256:").takeIf { it.length == 64 } ?: ""
-            val isNewer = updatedSec > BuildConfig.BUILD_TIME_SEC + 90L
+            // Allow 15 min CI packaging/upload lag so a freshly installed build never flags itself as an update.
+            val isNewer = updatedSec > BuildConfig.BUILD_TIME_SEC + 900L && updatedSec != alreadyCheckedSec
             return UpdateInfo(
                 versionCode = if (isNewer) -1L else BuildConfig.VERSION_CODE.toLong(),
                 versionName = if (updatedAt.length >= 10) "0.0.23-bridge (${updatedAt.take(10)})" else "0.0.23-bridge",
@@ -260,6 +273,7 @@ class AppUpdater(private val context: Context) {
                 sha256 = sha256,
                 size = size,
                 changelog = j.optString("body", "").trim().ifEmpty { null },
+                assetUpdatedSec = updatedSec,
             )
         }
         return null
@@ -298,7 +312,15 @@ class AppUpdater(private val context: Context) {
             part.delete()
             throw BadFile("hash")
         }
-        verifyArchive(part, info)
+        try {
+            verifyArchive(part, info)
+        } catch (e: AlreadyCurrent) {
+            part.delete()
+            throw e
+        } catch (e: Exception) {
+            part.delete()
+            throw e
+        }
         part.renameTo(apkFile(info))
         File(dir, "update.json").writeText(info.copy(sha256 = hash).toJson())
     }
@@ -336,7 +358,9 @@ class AppUpdater(private val context: Context) {
         val archive = pm.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES) ?: throw BadFile("unreadable")
         if (archive.packageName != context.packageName) throw BadFile("package")
         if (info.versionCode > 0 && archive.longVersionCode != info.versionCode) throw BadFile("version")
-        if (info.versionCode <= 0 && archive.longVersionCode <= BuildConfig.VERSION_CODE) throw BadFile("version")
+        if (info.versionCode <= 0 && archive.longVersionCode <= BuildConfig.VERSION_CODE) {
+            throw AlreadyCurrent(info.assetUpdatedSec)
+        }
         val installed = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         val theirs = archive.signingInfo?.apkContentsSigners?.fingerprints()
         val ours = installed.signingInfo?.apkContentsSigners?.fingerprints()
@@ -386,6 +410,7 @@ class AppUpdater(private val context: Context) {
     }
 
     private class BadFile(what: String) : Exception(what)
+    private class AlreadyCurrent(val assetSec: Long) : Exception("already current")
 
     companion object {
         const val REPO = "https://github.com/kernel-tester-x/openmemeband"
@@ -398,6 +423,7 @@ class AppUpdater(private val context: Context) {
         private const val K_LAST_CHECK = "last_check"
         private const val K_DISMISSED = "dismissed_version"
         private const val K_CHANNEL = "channel"
+        private const val K_CHECKED_ASSET_SEC = "checked_asset_sec"
 
         private fun channelOf(name: String?) = when (name) {
             "stable" -> UpdateChannel.STABLE

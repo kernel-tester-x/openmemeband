@@ -34,7 +34,7 @@ import java.nio.FloatBuffer
  *
  * Uses GPU hardware YUV->RGBA conversion via `samplerExternalOES` instead of `ImageReader(RGBA_8888)`,
  * avoiding Qualcomm/MediaCodec YUV-buffer segfaults and garbled frames while cropping and rotating
- * directly into the exact Mi Band 10 frame size (`212x120` portrait, `212x376` shorts/fullscreen).
+ * directly into Vela-safe Mi Band 10 frame sizes (`160x90` portrait, `144x256` shorts/fullscreen).
  */
 class HeadlessPlayer(
     context: Context,
@@ -68,7 +68,8 @@ class HeadlessPlayer(
     private var pixelBuf: ByteBuffer? = null
     private var readBitmap: Bitmap? = null
     private val stMatrix = FloatArray(16)
-    private var hasFrame = false
+    @Volatile private var hasFrame = false
+    @Volatile private var loggedFirstFrame = false
 
     private val vertexBuf: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder())
@@ -123,8 +124,20 @@ class HeadlessPlayer(
                         }
                     }
 
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        val name = when (playbackState) {
+                            Player.STATE_IDLE -> "IDLE"
+                            Player.STATE_BUFFERING -> "BUFFERING"
+                            Player.STATE_READY -> "READY"
+                            Player.STATE_ENDED -> "ENDED"
+                            else -> playbackState.toString()
+                        }
+                        onLog("Player state: $name")
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
-                        onLog("ExoPlayer error: ${error.errorCodeName}")
+                        val cause = error.cause?.message?.take(60) ?: ""
+                        onLog("ExoPlayer error: ${error.errorCodeName} $cause".trim())
                     }
                 })
             }
@@ -133,7 +146,7 @@ class HeadlessPlayer(
         }
     }
 
-    /** Re-renders the most recent decoded frame immediately (e.g. after toggling Fullscreen). */
+    /** Re-renders the most recent decoded frame immediately (e.g. after toggling Fullscreen or waking). */
     fun requestImmediateFrame() {
         lastCaptureMs = 0L
         glHandler.post {
@@ -175,7 +188,7 @@ class HeadlessPlayer(
                 return
             }
 
-            ensurePbufferSize(212, 120)
+            ensurePbufferSize(160, 90)
 
             glProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
             posLoc = GLES20.glGetAttribLocation(glProgram, "aPos")
@@ -192,7 +205,7 @@ class HeadlessPlayer(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
             val st = SurfaceTexture(oesTexId)
-            st.setDefaultBufferSize(384, 216)
+            st.setDefaultBufferSize(320, 180)
             st.setOnFrameAvailableListener({ texture ->
                 try {
                     texture.updateTexImage()
@@ -200,7 +213,7 @@ class HeadlessPlayer(
                     hasFrame = true
                     if (!streaming || !canSendFrame()) return@setOnFrameAvailableListener
                     val now = System.currentTimeMillis()
-                    if (now - lastCaptureMs < 110L) return@setOnFrameAvailableListener
+                    if (now - lastCaptureMs < 90L) return@setOnFrameAvailableListener
                     lastCaptureMs = now
                     renderAndEmitCurrentFrame()
                 } catch (e: Exception) {
@@ -240,9 +253,9 @@ class HeadlessPlayer(
     private fun renderAndEmitCurrentFrame() {
         val curMode = mode
         val (outW, outH) = when (curMode) {
-            FrameMode.PORTRAIT -> 212 to 120
-            FrameMode.SHORTS -> 212 to 376
-            FrameMode.FULLSCREEN -> 212 to 376
+            FrameMode.PORTRAIT -> 160 to 90
+            FrameMode.SHORTS -> 144 to 256
+            FrameMode.FULLSCREEN -> 144 to 256
         }
         ensurePbufferSize(outW, outH)
 
@@ -276,7 +289,7 @@ class HeadlessPlayer(
                 u1, v0,  // TR -> bottom-right of video
             )
             !fsRotate270 -> floatArrayOf(
-                // 90° clockwise rotation onto 212x376 portrait screen
+                // 90° clockwise rotation onto 144x256 portrait screen
                 u0, v0,  // BL (Bitmap top-left)     <- video bottom-left
                 u0, v1,  // BR (Bitmap top-right)    <- video top-left
                 u1, v0,  // TL (Bitmap bottom-left)  <- video bottom-right
@@ -317,21 +330,29 @@ class HeadlessPlayer(
         buf.rewind()
         bmp.copyPixelsFromBuffer(buf)
 
-        val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(34, 28, 22, 16) else intArrayOf(26, 20, 15, 11)
+        val qualities = if (curMode == FrameMode.PORTRAIT) intArrayOf(36, 28, 22, 16) else intArrayOf(30, 24, 18, 13)
+        val maxBytes = if (curMode == FrameMode.PORTRAIT) 4200 else 5200
         var jpeg: ByteArray? = null
         for (q in qualities) {
-            val baos = ByteArrayOutputStream(6144)
+            val baos = ByteArrayOutputStream(4096)
             bmp.compress(Bitmap.CompressFormat.JPEG, q, baos)
             val bytes = baos.toByteArray()
             jpeg = bytes
-            if (bytes.size <= 8200) break
+            if (bytes.size <= maxBytes) break
         }
         if (jpeg != null) {
+            if (!loggedFirstFrame) {
+                loggedFirstFrame = true
+                onLog("First frame ${outW}x${outH} (${jpeg.size} B)")
+            }
             onJpegFrame(jpeg)
         }
     }
 
     fun playStream(videoUrl: String, audioUrl: String?, loop: Boolean) {
+        hasFrame = false
+        loggedFirstFrame = false
+        lastCaptureMs = 0L
         main.post {
             val exo = player ?: return@post
             exo.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -346,22 +367,41 @@ class HeadlessPlayer(
             exo.volume = if (muted) 0f else 1f
             exo.prepare()
             exo.playWhenReady = true
+            exo.play()
         }
     }
 
-    fun togglePlayPause(): Boolean {
-        var nowPlaying = false
+    fun play() {
         main.post {
             val exo = player ?: return@post
-            if (exo.isPlaying) {
-                exo.pause()
-                nowPlaying = false
-            } else {
-                exo.play()
-                nowPlaying = true
+            if (exo.playbackState == Player.STATE_IDLE && exo.mediaItemCount > 0) {
+                exo.prepare()
             }
+            exo.playWhenReady = true
+            exo.play()
         }
-        return nowPlaying
+    }
+
+    fun togglePlayPause(onResult: (Boolean) -> Unit = {}) {
+        main.post {
+            val exo = player
+            if (exo == null) {
+                onResult(false)
+                return@post
+            }
+            val shouldPlay = !exo.playWhenReady && !exo.isPlaying
+            if (shouldPlay) {
+                if (exo.playbackState == Player.STATE_IDLE && exo.mediaItemCount > 0) {
+                    exo.prepare()
+                }
+                exo.playWhenReady = true
+                exo.play()
+            } else {
+                exo.playWhenReady = false
+                exo.pause()
+            }
+            onResult(shouldPlay)
+        }
     }
 
     fun setMutedState(isMuted: Boolean) {
@@ -381,7 +421,10 @@ class HeadlessPlayer(
     }
 
     fun pause() {
-        main.post { player?.pause() }
+        main.post {
+            player?.playWhenReady = false
+            player?.pause()
+        }
     }
 
     fun getPositionSnapshot(cb: (playing: Boolean, curSec: Long, durSec: Long) -> Unit) {
@@ -392,7 +435,7 @@ class HeadlessPlayer(
             } else {
                 val cur = (exo.currentPosition / 1000L).coerceAtLeast(0L)
                 val dur = if (exo.duration > 0L) exo.duration / 1000L else 0L
-                cb(exo.isPlaying, cur, dur)
+                cb(exo.isPlaying || exo.playWhenReady, cur, dur)
             }
         }
     }

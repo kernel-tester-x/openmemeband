@@ -49,6 +49,7 @@ object YouTubeBackend {
         .build()
 
     private val idPattern = Pattern.compile("(?:[?&]v=|/shorts/|youtu\\.be/)([A-Za-z0-9_-]{11})")
+    private val numericEntityPattern = Regex("&#(x?[0-9A-Fa-f]+);")
 
     @Synchronized
     fun ensureInit() {
@@ -120,21 +121,36 @@ object YouTubeBackend {
         }.getOrDefault(emptyList())
     }
 
-    fun fetchShortsFeed(limit: Int = 12): List<FeedItem> {
+    fun fetchShortsFeed(limit: Int = 16): List<FeedItem> {
         ensureInit()
-        val queries = listOf("#shorts trending", "youtube shorts viral")
+        val queries = listOf("#shorts", "youtube shorts", "viral shorts")
+        val seen = HashSet<String>()
+        val shorts = ArrayList<FeedItem>(limit)
+        val fallback = ArrayList<FeedItem>(limit)
         for (q in queries) {
-            val items = runCatching {
+            if (shorts.size >= limit) break
+            runCatching {
                 val extractor = ServiceList.YouTube.getSearchExtractor(q)
                 extractor.fetchPage()
                 val raw = extractor.initialPage.items.filterIsInstance<StreamInfoItem>()
-                val shortOnly = raw.filter { it.duration in 1..65 || it.url.contains("/shorts/") }
-                val picked = if (shortOnly.isNotEmpty()) shortOnly else raw
-                extractFeedItems(picked, limit)
-            }.getOrDefault(emptyList())
-            if (items.isNotEmpty()) return items
+                for (item in raw) {
+                    val vid = extractVideoId(item.url ?: "") ?: continue
+                    val isShort = item.duration in 1..75 || (item.url ?: "").contains("/shorts/")
+                    val feedItem = FeedItem(
+                        id = vid,
+                        title = cleanForBand(item.name ?: "YouTube Short").ifEmpty { "YouTube Short" }.take(48),
+                        channel = cleanForBand(item.uploaderName ?: "YouTube").ifEmpty { "YouTube" }.take(24),
+                        duration = formatDuration(item.duration)
+                    )
+                    if (isShort) {
+                        if (seen.add(vid) && shorts.size < limit) shorts.add(feedItem)
+                    } else if (fallback.size < limit && fallback.none { it.id == vid }) {
+                        fallback.add(feedItem)
+                    }
+                }
+            }
         }
-        return emptyList()
+        return if (shorts.size >= 4) shorts else (shorts + fallback.filter { f -> shorts.none { it.id == f.id } }).take(limit)
     }
 
     fun resolveVideo(videoId: String): ResolvedVideo {
@@ -181,16 +197,12 @@ object YouTubeBackend {
         require(!chosenVideoUrl.isNullOrBlank()) { "No playable stream URL for $videoId" }
 
         val related = extractFeedItems(info.relatedItems, 6)
-        val desc = (info.description?.content ?: "")
-            .replace(Regex("<[^>]+>"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(260)
+        val desc = cleanForBand(info.description?.content ?: "").take(260)
 
         return ResolvedVideo(
             id = videoId,
-            title = (info.name ?: "YouTube Video").take(52),
-            channel = (info.uploaderName ?: "YouTube").take(28),
+            title = cleanForBand(info.name ?: "YouTube Video").ifEmpty { "YouTube Video" }.take(52),
+            channel = cleanForBand(info.uploaderName ?: "YouTube").ifEmpty { "YouTube" }.take(28),
             durationSec = info.duration.coerceAtLeast(0L),
             views = formatCount(info.viewCount, "views"),
             likes = formatCount(info.likeCount, ""),
@@ -207,12 +219,9 @@ object YouTubeBackend {
             val url = "https://www.youtube.com/watch?v=$videoId"
             val info = CommentsInfo.getInfo(ServiceList.YouTube, url)
             info.relatedItems.take(limit).mapNotNull { item ->
-                val text = (item.commentText?.content ?: "")
-                    .replace(Regex("<[^>]+>"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
+                val text = cleanForBand(item.commentText?.content ?: "")
                 if (text.length > 2) {
-                    val who = (item.uploaderName ?: "").take(16)
+                    val who = cleanForBand(item.uploaderName ?: "").take(16)
                     val line = if (who.isNotEmpty()) "$who: $text" else text
                     line.take(90)
                 } else {
@@ -233,13 +242,49 @@ object YouTubeBackend {
             out.add(
                 FeedItem(
                     id = vid,
-                    title = (item.name ?: "YouTube Video").replace(Regex("\\s+"), " ").trim().take(48),
-                    channel = (item.uploaderName ?: "YouTube").trim().take(24),
+                    title = cleanForBand(item.name ?: "YouTube Video").ifEmpty { "YouTube Video" }.take(48),
+                    channel = cleanForBand(item.uploaderName ?: "YouTube").ifEmpty { "YouTube" }.take(24),
                     duration = formatDuration(item.duration)
                 )
             )
         }
         return out
+    }
+
+    /** Strips HTML tags, decodes HTML entities, and removes unsupported emoji glyphs that render as boxes on Mi Band 10. */
+    private fun cleanForBand(raw: String): String {
+        if (raw.isEmpty()) return ""
+        var s = raw
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&amp;", "&")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+        s = numericEntityPattern.replace(s) { m ->
+            val code = m.groupValues[1]
+            val cp = runCatching {
+                if (code.startsWith("x", ignoreCase = true)) code.substring(1).toInt(16) else code.toInt()
+            }.getOrNull()
+            if (cp != null && cp in 32..0xD7FF) cp.toChar().toString() else " "
+        }
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val count = Character.charCount(cp)
+            val skip = cp >= 0x10000 ||
+                cp == 0xFE0E || cp == 0xFE0F || cp == 0x200D ||
+                cp in 0x2600..0x27BF || cp in 0x2300..0x23FF
+            if (!skip) {
+                sb.appendCodePoint(cp)
+            }
+            i += count
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
     }
 
     private fun extractVideoId(url: String): String? {
